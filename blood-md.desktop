@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Blood MD
+GenericName=Markdown Reader
+Comment=Read Markdown files
+Exec=blood-md %f
+Icon=blood-md
+Terminal=false
+Categories=Office;Viewer;
+MimeType=text/markdown;text/x-markdown;
+Keywords=markdown;md;reader;

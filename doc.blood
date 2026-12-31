@@ -1,0 +1,421 @@
+/// A Markdown file as a tree: `Doc.parse` turns the events of Blood's `md` package into blocks and
+/// inline content, and keeps what makes sense of any raw HTML.
+namespace blood_md
+
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const CODE: u8 = 4
+pub const STRIKE: u8 = 8
+
+pub enum Inline {
+    Text { text: str, marks: u8, link: str }
+    /// `width` is what HTML asks for, or 0.
+    Image { src: str, alt: str, link: str, width: f32 }
+    Break
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+pub struct Item {
+    /// A task's box: ticked, unticked, or none.
+    pub task: Option<bool>
+    pub blocks: Vec<Block>
+}
+
+pub enum Block {
+    Heading { level: u64, text: Vec<Inline> }
+    Para { text: Vec<Inline> }
+    Code { lang: str, text: str }
+    List { ordered: bool, start: u64, tight: bool, items: Vec<Item> }
+    /// `alert` is GitHub's kind of note ("NOTE", "WARNING"…), or empty.
+    Quote { alert: str, blocks: Vec<Block> }
+    /// The first row is the header.
+    Table { aligns: Vec<Align>, rows: Vec<Vec<Vec<Inline>>> }
+    Rule
+}
+
+pub struct Doc { pub blocks: Vec<Block> }
+
+priv enum Kind { Root, Quote, List { ordered: bool, start: u64, tight: bool }, Item { task: Option<bool> } }
+priv struct Frame { kind: Kind, blocks: Vec<Block> = [], items: Vec<Item> = [] }
+
+pub fn Doc.parse(src: str) -> Doc {
+    let stack: Vec<Frame> = [Frame { kind: .Root }]
+    let from = front_matter(src)
+    if from > 0 {
+        let inner = src[0..from].trim()
+        add(mut stack, .Code { lang: "yaml", text: inner[3..(inner.len() - 3)].trim() })
+    }
+    md.parse_events(src[from..src.len()], .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len {
+            match batch.events[i] {
+                .Quote { count } => { for _ in 0..count { stack.push(Frame { kind: .Quote }) } }
+                .EndQuote { count } => { for _ in 0..count { close(mut stack) } }
+                .Item { kind, position, task } => {
+                    if position is .First { fit } {
+                        let tight = fit is .Tight
+                        match kind {
+                            .Bullet => stack.push(Frame { kind: .List { ordered: false, start: 0, tight } })
+                            .Ordered { start } => stack.push(Frame { kind: .List { ordered: true, start, tight } })
+                        }
+                    }
+                    let box: Option<bool> = match task { .None => .None, .Unchecked => .Some(false), .Checked => .Some(true) }
+                    stack.push(Frame { kind: .Item { task: box } })
+                }
+                .EndItem => close(mut stack)
+                .EndList { count, .. } => { for _ in 0..count { close(mut stack); close(mut stack) } }
+                .Heading { level, text } => {
+                    let w = Words {}
+                    inlines.parse(text.slice(batch.text)) { ev => w.hear(ev) }
+                    add(mut stack, .Heading { level, text: move w.out })
+                }
+                .Para { text, .. } => {
+                    let w = Words {}
+                    inlines.parse(text.slice(batch.text)) { ev => w.hear(ev) }
+                    if w.out.len() > 0 { add(mut stack, .Para { text: move w.out }) }
+                }
+                .Rule => add(mut stack, .Rule)
+                .Code { info, text } => {
+                    let words = std.text.from_utf8_lossy(info.slice(batch.text)).trim().split(" ")
+                    let lang = if words.len() > 0 { words[0].clone() } else { "" }
+                    add(mut stack, .Code { lang, text: std.text.from_utf8_lossy(text.slice(batch.text)) })
+                }
+                .Raw { text } => {
+                    let raw = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let out = raw_html(raw)
+                    if out.len() > 0 {
+                        let level = heading_level(raw)
+                        if level > 0 { add(mut stack, .Heading { level, text: move out }) } else { add(mut stack, .Para { text: move out }) }
+                    }
+                }
+                .Table { text, layout } => {
+                    let table = text.slice(batch.text)
+                    let aligns: Vec<Align> = []
+                    let head: Vec<Vec<Inline>> = []
+                    for c in layout.start..layout.end {
+                        let col = batch.columns[c]
+                        aligns.push(match col.align { .Center => .Center, .Right => .Right, _ => .Left })
+                        let w = Words {}
+                        inlines.parse_cell(col.cell.slice(table)) { ev => w.hear(ev) }
+                        head.push(move w.out)
+                    }
+                    let rows: Vec<Vec<Vec<Inline>>> = [move head]
+                    let cells: Vec<md.Span> = []
+                    let at = layout.body
+                    while at < table.len {
+                        let end = std.bytes.find_byte(table, at, table.len, 10u8)
+                        let line = table[at..end]
+                        md.split_table_row(line, mut cells)
+                        let row: Vec<Vec<Inline>> = []
+                        for c in cells {
+                            let w = Words {}
+                            inlines.parse_cell(c.slice(line)) { ev => w.hear(ev) }
+                            if row.len() < aligns.len() { row.push(move w.out) }
+                        }
+                        rows.push(move row)
+                        at = end + 1
+                    }
+                    add(mut stack, .Table { aligns: move aligns, rows: move rows })
+                }
+            }
+        }
+    }
+    while stack.len() > 1 { close(mut stack) }
+    Doc { blocks: std.mem.take(mut stack[0].blocks) }
+}
+
+/// Where the text after a leading `---` block of settings starts, or 0 without one.
+priv fn front_matter(src: str) -> u64 {
+    if !src.starts_with("---\n") && !src.starts_with("---\r\n") { return 0 }
+    let at = (src.find("\n") ?? 0) + 1
+    let first = at
+    while at < src.len() {
+        let end = src.find_from("\n", at) ?? src.len()
+        let line = src[at..end].trim()
+        // An empty first line means a rule, not settings.
+        if at == first && (line.is_empty() || !line.contains(":")) { return 0 }
+        at = std.num.min(end + 1, src.len())
+        if line == "---" { return at }
+    }
+    0
+}
+
+priv fn add(mut stack: Vec<Frame>, move b: Block) { let top = stack.len() - 1; stack[top].blocks.push(move b) }
+
+/// Ends the innermost open block and puts it in the one around it.
+priv fn close(mut stack: Vec<Frame>) {
+    if stack.len() < 2 { return }
+    let Frame { kind, blocks, items } = stack.pop() catch { _ => return }
+    match kind {
+        .Root => {}
+        .Quote => { let alert = take_alert(mut blocks); add(mut stack, .Quote { alert, blocks: move blocks }) }
+        .List { ordered, start, tight } => add(mut stack, .List { ordered, start, tight, items: move items })
+        .Item { task } => { let top = stack.len() - 1; stack[top].items.push(Item { task, blocks: move blocks }) }
+    }
+}
+
+/// Takes `[!NOTE]` and the like off the start of a quote.
+priv fn take_alert(mut blocks: Vec<Block>) -> str {
+    if blocks.len() == 0 { return "" }
+    let found = ""
+    let left: Vec<Inline> = []
+    if blocks[0] is .Para { text } && text.len() > 0 && text[0] is .Text { text: words, marks: 0, .. } {
+        for name in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {
+            let tag = "[!$name]"
+            if words.starts_with(tag) {
+                found = name.clone()
+                let rest = words[tag.len()..words.len()].trim()
+                if !rest.is_empty() { left.push(.Text { text: rest, marks: 0, link: "" }) }
+                for i in 1..text.len() { if left.len() > 0 || !(text[i] is .Break) { left.push(text[i].clone()) } }
+            }
+        }
+    }
+    if found.is_empty() { return "" }
+    if left.len() > 0 { blocks[0] = .Para { text: move left } } else { let _ = try blocks.remove(0) }
+    found
+}
+
+/// Inline content being gathered.
+priv struct Words {
+    out: Vec<Inline> = []
+    bold: u64 = 0
+    italic: u64 = 0
+    strike: u64 = 0
+    code: u64 = 0
+    links: Vec<str> = []
+    /// How deep in images it is. What is in one is its description.
+    images: u64 = 0
+    src: str = ""
+    alt: str = ""
+}
+
+priv fn Words.link(w: Words) -> str { if w.links.len() > 0 { w.links[w.links.len() - 1].clone() } else { "" } }
+
+priv fn Words.say(mut w: Words, text: str, extra: u8 = 0) {
+    if text.is_empty() { return }
+    if w.images > 0 { w.alt.push(text); return }
+    if extra & CODE == 0 && w.code == 0 {
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < text.len() {
+            if emoji_at(text, i) is .Some(e) {
+                w.write(text[from..i].clone(), extra)
+                w.out.push(.Image { src: "$EMOJI${e.0}", alt: text[i..(i + e.1)].clone(), link: w.link(), width: 0.0 })
+                i += e.1
+                from = i
+            } else { i += char_at(text, i).1 }
+        }
+        w.write(text[from..text.len()].clone(), extra)
+    } else { w.write(text, extra) }
+}
+
+priv fn Words.write(mut w: Words, text: str, extra: u8) {
+    if text.is_empty() { return }
+    let marks = extra | (if w.bold > 0 { BOLD } else { 0 }) | (if w.italic > 0 { ITALIC } else { 0 }) | (if w.strike > 0 { STRIKE } else { 0 }) | (if w.code > 0 { CODE } else { 0 })
+    let link = w.link()
+    let n = w.out.len()
+    if n > 0 && w.out[n - 1] is .Text { text: old, marks: m, link: l } && m == marks && l == link {
+        let all = old.clone()
+        all.push(text)
+        w.out[n - 1] = .Text { text: all, marks, link }
+        return
+    }
+    w.out.push(.Text { text: text.clone(), marks, link })
+}
+
+priv fn Words.hear(mut w: Words, ev: md.Inline) {
+    match ev {
+        .Text { text } => w.say(std.text.from_utf8_lossy(text))
+        .Code { text } => w.say(std.text.from_utf8_lossy(text), CODE)
+        .Html { text } => w.tag(std.text.from_utf8_lossy(text))
+        .Autolink { kind, text, .. } => {
+            let words = std.text.from_utf8_lossy(text)
+            let to = match kind { .Email => "mailto:$words", .Www => "http://$words", _ => words.clone() }
+            w.links.push(to)
+            w.say(words)
+            let _ = try w.links.pop()
+        }
+        .Open { tag } => match tag { .Em => w.italic += 1, .Strong => w.bold += 1, .Del => w.strike += 1 }
+        .Close { tag } => match tag { .Em => less(mut w.italic), .Strong => less(mut w.bold), .Del => less(mut w.strike) }
+        .Link { dest, .. } => w.links.push(std.text.from_utf8_lossy(dest))
+        .EndLink => { let _ = try w.links.pop() }
+        .Image { dest, .. } => {
+            if w.images == 0 { w.src = std.text.from_utf8_lossy(dest); w.alt = "" }
+            w.images += 1
+        }
+        .EndImage => {
+            less(mut w.images)
+            if w.images == 0 { w.out.push(.Image { src: w.src.clone(), alt: w.alt.clone(), link: w.link(), width: 0.0 }) }
+        }
+        .Break { kind } => if kind is .Hard { w.end_line() } else { w.say(" ") }
+    }
+}
+
+priv fn less(mut n: u64) { if n > 0 { n -= 1 } }
+
+priv fn Words.end_line(mut w: Words) { if w.images == 0 { w.out.push(.Break) } }
+
+/// Starts a new line unless it is at the start of one.
+priv fn Words.fresh_line(mut w: Words) {
+    let n = w.out.len()
+    if n > 0 && !(w.out[n - 1] is .Break) { w.out.push(.Break) }
+}
+
+/// Follows one HTML tag. Those that say nothing about how text looks are left out.
+priv fn Words.tag(mut w: Words, raw: str) {
+    if raw.len() < 3 || raw.starts_with("<!") || raw.starts_with("<?") { return }
+    let is_end = raw.starts_with("</")
+    let from: u64 = if is_end { 2 } else { 1 }
+    let to = from
+    while to < raw.len() && is_name(raw.byte(to)) { to += 1 }
+    let name = std.text.ascii_lower_str(raw[from..to].clone())
+    match name {
+        "b" | "strong" | "th" | "summary" => if is_end { less(mut w.bold) } else { w.bold += 1 }
+        "i" | "em" | "cite" => if is_end { less(mut w.italic) } else { w.italic += 1 }
+        "s" | "del" | "strike" => if is_end { less(mut w.strike) } else { w.strike += 1 }
+        "code" | "kbd" | "samp" | "tt" | "pre" => if is_end { less(mut w.code) } else { w.code += 1 }
+        "a" => if is_end { let _ = try w.links.pop() } else { w.links.push(attr(raw, "href")) }
+        "br" => w.end_line()
+        "img" => if w.images == 0 {
+            let wide = std.num.parse_u64(attr(raw, "width").replace("px", "")) ?? 0
+            w.out.push(.Image { src: attr(raw, "src"), alt: attr(raw, "alt"), link: w.link(), width: wide.to_f32() })
+        }
+        "li" => { w.fresh_line(); if !is_end { w.say("• ") } }
+        "p" | "div" | "tr" | "ul" | "ol" | "table" | "blockquote" => w.fresh_line()
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { w.fresh_line(); if is_end { less(mut w.bold) } else { w.bold += 1 } }
+        "td" => w.say(" ")
+        _ => {}
+    }
+    if name == "summary" && is_end { w.fresh_line() }
+}
+
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' }
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// An attribute of a tag, decoded, or nothing.
+priv fn attr(tag: str, want: str) -> str {
+    let i: u64 = 1
+    let n = tag.len()
+    while i < n && is_name(tag.byte(i)) { i += 1 }
+    while i < n {
+        while i < n && !is_name(tag.byte(i)) { i += 1 }
+        let from = i
+        while i < n && is_name(tag.byte(i)) { i += 1 }
+        let name = std.text.ascii_lower_str(tag[from..i].clone())
+        while i < n && is_blank(tag.byte(i)) { i += 1 }
+        if i >= n || tag.byte(i) != '=' { continue }
+        i += 1
+        while i < n && is_blank(tag.byte(i)) { i += 1 }
+        if i >= n { return "" }
+        let q = tag.byte(i)
+        let quoted = q == '"' || q == '\''
+        if quoted { i += 1 }
+        let start = i
+        while i < n && (if quoted { tag.byte(i) != q } else { !is_blank(tag.byte(i)) && tag.byte(i) != '>' }) { i += 1 }
+        if name == want { return html.decode_entities(tag[start..i].clone()) }
+        if quoted && i < n { i += 1 }
+    }
+    ""
+}
+
+/// The level of the heading a block of HTML starts with, or 0.
+priv fn heading_level(raw: str) -> u64 {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.len() < 4 || !s.starts_with("<h") { return 0 }
+    let d = s.byte(2)
+    if d >= '1' && d <= '6' { (d - '0').to_u64() } else { 0 }
+}
+
+/// The text and images of a block of HTML.
+priv fn raw_html(raw: str) -> Vec<Inline> {
+    let w = Words {}
+    let low = std.text.ascii_lower_str(raw)
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        if raw.byte(at) == '<' {
+            let rest: view str = low[at..n]
+            let past = if rest.starts_with("<!--") { (low.find_from("-->", at) ?? n) + 3 }
+                else if rest.starts_with("<script") { (low.find_from("</script>", at) ?? n) + 9 }
+                else if rest.starts_with("<style") { (low.find_from("</style>", at) ?? n) + 8 }
+                else {
+                    let end = (raw.find_from(">", at) ?? n) + 1
+                    w.tag(raw[at..std.num.min(end, n)])
+                    end
+                }
+            at = std.num.min(past, n)
+            continue
+        }
+        let end = std.num.min(raw.find_from("<", at) ?? n, n)
+        let text = squeeze(html.decode_entities(raw[at..end].clone()))
+        let k = w.out.len()
+        if k == 0 || w.out[k - 1] is .Break { text = trim_start(text) }
+        w.say(text)
+        at = end
+    }
+    while w.out.len() > 0 && is_empty_inline(w.out[w.out.len() - 1]) { let _ = try w.out.pop() }
+    move w.out
+}
+
+priv fn is_empty_inline(t: Inline) -> bool { match t { .Break => true, .Text { text, .. } => text.trim().is_empty(), .Image { .. } => false } }
+
+priv fn trim_start(s: str) -> str { let i: u64 = 0; while i < s.len() && is_blank(s.byte(i)) { i += 1 }; s[i..s.len()].clone() }
+
+/// Every run of white space as one space.
+priv fn squeeze(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let was = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_blank(c) { if !was { out.push_byte(' ') }; was = true } else { out.push_byte(c); was = false }
+    }
+    out.to_str() ?? ""
+}
+
+/// The words of some inline content, without their looks.
+pub fn plain(text: Vec<Inline>) -> str {
+    let out = ""
+    for t in text {
+        match t { .Text { text: s, .. } => out.push(s), .Image { alt, .. } => out.push(alt), .Break => out.push(" ") }
+    }
+    out
+}
+
+/// The name that links to a heading use, as GitHub makes it.
+pub fn slug_of(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let low = std.text.ascii_lower_str(s.trim())
+    // Emoji are left out.
+    let skip: u64 = 0
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if c >= 0xF0 { skip = 4 }
+        if skip > 0 { skip -= 1; continue }
+        if c == ' ' { out.push_byte('-') } else if (is_name(c) || c == '_' || c >= 128) { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The address of every image, once.
+pub fn Doc.images(d: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    images_in(d.blocks, mut out)
+    out
+}
+
+priv fn images_in(blocks: Vec<Block>, mut out: Vec<str>) {
+    for b in blocks {
+        match b {
+            .Heading { text, .. } | .Para { text } => images_of(text, mut out)
+            .List { items, .. } => { for i in items { images_in(i.blocks, mut out) } }
+            .Quote { blocks: inner, .. } => images_in(inner, mut out)
+            .Table { rows, .. } => { for row in rows { for c in row { images_of(c, mut out) } } }
+            .Code { .. } | .Rule => {}
+        }
+    }
+}
+
+priv fn images_of(text: Vec<Inline>, mut out: Vec<str>) {
+    for t in text { if t is .Image { src, .. } && !out.contains(src) { out.push(src.clone()) } }
+}

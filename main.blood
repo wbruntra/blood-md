@@ -1,0 +1,280 @@
+/// `blood-md FILE` opens a window on a Markdown file.
+namespace blood_md
+
+priv const USAGE: str = "usage: blood-md [--light | --dark] [--zoom PERCENT] [--size WxH] [--shot PNG] [FILE | -]\n\nShows a Markdown file. `-` reads standard input.\n--shot saves a picture of the page without opening a window.\n"
+
+priv const HINT: str = "# blood-md\n\nOpen a Markdown file with this program, or name one in a terminal:\n\n```sh\nblood-md README.md\n```\n"
+
+/// The widest a picture is kept, in pixels.
+priv const MOST_PIXELS: u32 = 2048
+/// Faces from here on are for other scripts.
+priv const SCRIPT_FACES: u8 = ui.FACE_USER + 8
+/// The window has room for 256 pictures.
+priv const MOST_PICTURES: u64 = 200
+
+priv struct Flags { file: str = "", theme: Option<bool> = Option.None, zoom: i64 = 100, w: f32 = 900.0, h: f32 = 900.0, shot: str = "", down: f32 = 0.0, help: bool = false, bad: str = "" }
+
+priv fn read_flags(args: Vec<str>) -> Flags {
+    let f = Flags {}
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "-h" | "--help" => f.help = true
+            "--light" => f.theme = .Some(false)
+            "--dark" => f.theme = .Some(true)
+            "--zoom" => { f.zoom = std.num.clamp((std.num.parse_u64(next) ?? 100).to_i64(), 50, 250); i += 1 }
+            "--shot" => { f.shot = next; i += 1 }
+            "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
+            "--size" => {
+                let wh = next.split("x")
+                if wh.len() == 2 { f.w = (std.num.parse_u64(wh[0]) ?? 900).to_f32(); f.h = (std.num.parse_u64(wh[1]) ?? 900).to_f32() }
+                i += 1
+            }
+            _ => if args[i].starts_with("--") { f.bad = args[i].clone() } else { f.file = args[i].clone() }
+        }
+        i += 1
+    }
+    f
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let flags = read_flags(std.os.args())
+        if flags.help { let _ = try std.sys.Stdio.write_out(USAGE); return 0 }
+        if !flags.bad.is_empty() { std.sys.Stdio.eprintln("blood-md: unknown option ${flags.bad}\n$USAGE"); return 2 }
+        let text = if flags.file.is_empty() { HINT.clone() } else if flags.file == "-" {
+            std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { e => { std.sys.Stdio.eprintln("blood-md: $e"); return 1 } })
+        } else {
+            read(flags.file) catch { e => { std.sys.Stdio.eprintln("blood-md: $e"); return 1 } }
+        }
+        run(flags, text)
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text }
+}
+
+/// A document to go back to.
+priv struct Stop { path: str, y: f32 }
+
+priv fn run(flags: Flags, first: str) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let text = first.clone()
+    let a = App {
+        path: if flags.file == "-" { "" } else { flags.file.clone() }, doc: Doc.parse(text), art: Map.new(),
+        w: flags.w, h: flags.h, zoom: flags.zoom, dark: flags.theme ?? (is_dark() ?? false),
+    }
+    let ruler = Ruler.new()
+    let shooting = !flags.shot.is_empty()
+    let r = if shooting { ui.app.Runner.open_headless<ui.app.Main, Do>() } else { ui.app.Runner.open<ui.app.Main, Do>() }
+    defer r.close()
+    for f in [(ITALIC_FACE, "sans-serif:italic"), (BOLD_ITALIC_FACE, "sans-serif:italic:bold"), (MONO_BOLD_FACE, "monospace:bold")] {
+        let file = heard(["fc-match", "-f", "%{file}", f.1.clone()])
+        r.font(f.0, if !file.is_empty() { file } else if f.0 == MONO_BOLD_FACE { "monospace" } else { "sans-serif" })
+    }
+    dress(mut r, mut ruler, text)
+    let past: Vec<Stop> = []
+    let fresh = true
+    let anchor = ""
+    let quiet: u64 = 0
+    let going = true
+    while going {
+        going = r.next(mut a,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, title(s.path), ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.Size { w: flags.w, h: flags.h }, min: .Some(ui.Size { w: 320.0, h: 240.0 }) }
+                    theme: if s.dark { .Dark } else { .Light }
+                })
+                sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
+                if shooting { sh.every("shot", std.time.millis(20), .Scroll { by: 0.0 }) }
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut c => s.act(move msg, mut c) })
+        let changed = false
+        if fresh { fresh = false; hang(mut r, mut a); a.stale = true }
+        for c in move std.mem.take(mut a.chores) {
+            match move c {
+                .ScrollBy { by } => scroll(mut r, a, by)
+                .ScrollTo { y } => { let now = offset(mut r, a); scroll(mut r, a, y - now) }
+                .Browse { url } => { let _ = heard(["setsid", "-f", "xdg-open", url]) }
+                .Open { path, anchor: to } => {
+                    let next = read(path) catch { e => { std.sys.Stdio.eprintln("blood-md: $e"); continue } }
+                    past.push(Stop { path: a.path.clone(), y: offset(mut r, a) })
+                    a.path = path.clone()
+                    text = move next
+                    show(mut r, mut a, text)
+                    dress(mut r, mut ruler, text)
+                    anchor = to.clone()
+                    changed = true
+                }
+                .Back => {
+                    let was = past.pop() catch { _ => continue }
+                    let next = if was.path.is_empty() { first.clone() } else { read(was.path) ?? "" }
+                    a.path = was.path.clone()
+                    text = move next
+                    show(mut r, mut a, text)
+                    dress(mut r, mut ruler, text)
+                    a.chores.push(.ScrollTo { y: was.y })
+                    changed = true
+                }
+                .Reload => {
+                    if a.path.is_empty() { continue }
+                    let next = read(a.path) ?? text.clone()
+                    if next == text { continue }
+                    text = move next
+                    // Not a new visit, so it stays where it is scrolled.
+                    a.doc = Doc.parse(text)
+                    hang(mut r, mut a)
+                    dress(mut r, mut ruler, text)
+                    a.stale = true
+                }
+            }
+        }
+        if a.stale {
+            a.stale = false
+            let sizes: Map<str, Size> = Map.new()
+            a.art.for_each { src, art => sizes.insert(src.clone(), art.size) }
+            // The same place stays in view when the page gets another height.
+            let part = offset(mut r, a) / std.num.max(a.page_height(), 1.0)
+            let had = a.laid.h > 0.0
+            let _ = r.with_window(ui.app.MAIN) { mut w => a.laid = lay(a.doc, a.text_width(), 16.0 * a.scale(), sizes, mut ruler, w) }
+            if had && part > 0.0 { a.chores.push(.ScrollTo { y: part * a.page_height() }) }
+            changed = true
+        }
+        if !anchor.is_empty() {
+            if a.section_y(std.text.ascii_lower_str(unescape(anchor))) is .Some(y) { a.chores.push(.ScrollTo { y }) }
+            anchor = ""
+        }
+        if shooting && quiet == 2 && flags.down > 0.0 { scroll(mut r, a, flags.down) }
+        let near = std.f32.floor(offset(mut r, a) / STRIDE) * STRIDE
+        if near != a.near { a.near = near; changed = true }
+        if changed { r.invalidate(ui.app.MAIN) }
+        if a.chores.len() > 0 { r.wake_now() }
+        point(mut r)
+        if shooting {
+            quiet += 1
+            if quiet == 8 {
+                let ok = false
+                let _ = r.with_window(ui.app.MAIN) { mut w => ok = w.screenshot(flags.shot) }
+                return if ok { 0 } else { 1 }
+            }
+        }
+    }
+    if r.has_open_error(ui.app.MAIN) { std.sys.Stdio.eprintln("blood-md: couldn't open a window"); 2 } else { 0 }
+}
+
+priv fn title(path: str) -> str {
+    let parts = path.split("/")
+    if path.is_empty() { "blood-md" } else { parts[parts.len() - 1].clone() }
+}
+
+/// Shows another document from its top.
+priv fn show(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, text: str) needs { ui.WindowHost, std.sys.Fs } {
+    a.doc = Doc.parse(text)
+    a.visit += 1
+    a.near = 0.0
+    a.laid = Laid {}
+    a.stale = true
+    hang(mut r, mut a)
+}
+
+/// Loads the document's pictures from the disk and lets go of the ones before. It never fetches
+/// anything from the web: reading a file shouldn't tell anyone about it.
+priv fn hang(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) needs { ui.WindowHost, std.sys.Fs } {
+    let old = std.mem.replace(mut a.art, Map.new())
+    let emoji: Vec<u8> = []
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        old.for_each { _, art => w.release_image(art.id) }
+        for src in a.doc.images() {
+            if a.art.len() >= MOST_PICTURES { break }
+            if src.contains("://") || src.starts_with("data:") || src.starts_with("//") { continue }
+            let found: Option<image.Image> = if src.starts_with(EMOJI) {
+                if emoji.len() == 0 { emoji = std.sys.Fs.read(EMOJI_FONT) ?? [] }
+                let code = (std.num.parse_u64(src[EMOJI.len()..src.len()].clone()) ?? 0).to_u32()
+                if emoji_png(emoji, code) is .Some(png) { decoded(png) } else { .None }
+            } else { load(beside(a.path, split_anchor(src).0)) }
+            let .Some(pic) = move found else { continue }
+            let own = Size { w: pic.w.to_f32(), h: pic.h.to_f32() }
+            if pic.w > MOST_PIXELS || pic.h > MOST_PIXELS {
+                let k = MOST_PIXELS.to_f32() / std.num.max(own.w, own.h)
+                pic = image.resample(pic, std.num.max((own.w * k).to_u32(), 1), std.num.max((own.h * k).to_u32(), 1), .Lanczos) catch { _ => continue }
+            }
+            let id = w.upload_image(pic.pixels, pic.w.to_u64(), pic.h.to_u64())
+            if !id.is_none() { a.art.insert(src.clone(), Art { id, size: own }) }
+        }
+    }
+}
+
+/// Finds a font for each script in the text that the window has none for.
+priv fn dress(mut r: ui.app.Runner<ui.app.Main, Do>, mut ruler: Ruler, text: str) needs { ui.WindowHost, std.sys.Process } {
+    for s in scripts_in(text) {
+        let face = SCRIPT_FACES.to_u64() + ruler.faces.len()
+        if ruler.faces.contains(s.0) || face > 255 { continue }
+        let file = heard(["fc-match", "-f", "%{file}", "sans-serif:charset=${std.enc.hex_str([(s.1 >> 24).to_u8(), (s.1 >> 16).to_u8(), (s.1 >> 8).to_u8(), s.1.to_u8()])}"])
+        if file.is_empty() { continue }
+        r.font(face.to_u8(), file)
+        ruler.faces.insert(s.0, face.to_u8())
+    }
+}
+
+priv fn load(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    decoded(bytes)
+}
+
+priv fn decoded(bytes: Vec<u8>) -> Option<image.Image> {
+    let pic = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
+    if pic.w == 0 || pic.h == 0 { .None } else { .Some(move pic) }
+}
+
+priv fn offset(mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> f32 {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return 0.0 }
+    let at: f32 = 0.0
+    if move (r.take_slot(ix)) is .Some(lw) {
+        at = lw.session.scene.scroll_of(a.pane())
+        r.restore_slot(ix, move lw)
+    }
+    at
+}
+
+priv fn scroll(mut r: ui.app.Runner<ui.app.Main, Do>, a: App, by: f32) {
+    if by == 0.0 { return }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let now = lw.session.scene.now_ns
+        if lw.session.scene.eph.scroll_by(a.pane(), by, a.most(), now) { lw.session.scene.scroll_moved = true }
+        lw.session.scene.invalidate()
+        r.restore_slot(ix, move lw)
+    }
+}
+
+/// Gives the pointer a hand over a link.
+priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let on_link = lw.session.scene.slab.v.decl.find(lw.session.scene.hovered()) is .Some(n) && lw.session.scene.slab.v.decl.msg[n.to_u64()] is .Some(_)
+        let _ = lw.sh.set_cursor(if on_link { .Pointer } else { .Default })
+        r.restore_slot(ix, move lw)
+    }
+}
+
+/// What a program says when all goes well, or else nothing.
+priv fn heard(words: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    cmd.timeout_ns = 2_000_000_000
+    let out = std.sys.run_bytes(cmd, 0) catch { _ => return "" }
+    if out.status == .Code(0) { std.text.from_utf8_lossy(out.stdout).trim() } else { "" }
+}
+
+/// Whether the desktop is dark, or nothing when it doesn't say.
+priv fn is_dark() -> Option<bool> needs { std.sys.Process } {
+    let portal = heard(["gdbus", "call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"])
+    if portal.contains("uint32 1") { return .Some(true) }
+    if portal.contains("uint32 2") { return .Some(false) }
+    let scheme = heard(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"])
+    if scheme.is_empty() { .None } else { .Some(scheme.contains("dark")) }
+}

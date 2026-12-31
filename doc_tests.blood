@@ -1,0 +1,96 @@
+namespace blood_md
+
+/// A document as one line of text, to compare.
+priv fn sketch(blocks: Vec<Block>) -> str {
+    let parts: Vec<str> = []
+    for b in blocks {
+        parts.push(match b {
+            .Heading { level, text } => "h$level(${ink(text)})"
+            .Para { text } => "p(${ink(text)})"
+            .Code { lang, text } => "code:$lang(${text.trim()})"
+            .List { ordered, start, tight, items } => {
+                let all: Vec<str> = []
+                for i in items {
+                    let box = match i.task { .Some(true) => "[x]", .Some(false) => "[ ]", .None => "" }
+                    all.push("$box${sketch(i.blocks)}")
+                }
+                let kind = if ordered { "ol$start" } else { "ul" }
+                let fit = if tight { "" } else { "~" }
+                "$kind$fit(${std.text.join(all, "; ")})"
+            }
+            .Quote { alert, blocks: inner } => "quote$alert(${sketch(inner)})"
+            .Table { aligns, rows } => {
+                let all: Vec<str> = []
+                for row in rows { let cells: Vec<str> = []; for c in row { cells.push(ink(c)) }; all.push(std.text.join(cells, "|")) }
+                "table${aligns.len()}(${std.text.join(all, "; ")})"
+            }
+            .Rule => "hr"
+        })
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn ink(text: Vec<Inline>) -> str {
+    let out = ""
+    for t in text {
+        match t {
+            .Text { text: s, marks, link } => {
+                let m = "${if marks & BOLD != 0 { "b" } else { "" }}${if marks & ITALIC != 0 { "i" } else { "" }}${if marks & CODE != 0 { "c" } else { "" }}${if marks & STRIKE != 0 { "s" } else { "" }}"
+                let shown = if m.is_empty() { s.clone() } else { "$m<$s>" }
+                out.push(if link.is_empty() { shown } else { "$shown@$link" })
+            }
+            .Image { src, alt, .. } => out.push("img<$alt>@$src")
+            .Break => out.push("/")
+        }
+    }
+    out
+}
+
+priv fn of(src: str) -> str { sketch(Doc.parse(src).blocks) }
+
+test "inline looks" {
+    assert of("a **b** *c* ***d*** `e` ~~f~~") == "p(a b<b> i<c> bi<d> c<e> s<f>)"
+    assert of("[x **y**](z) <https://a.b>") == "p(x @zb<y>@z https://a.b@https://a.b)"
+    assert of("one\ntwo  \nthree") == "p(one two/three)"
+    assert of("![a *b*](c.png)") == "p(img<a b>@c.png)"
+    assert of("[a][r]\n\n[r]: /to") == "p(a@/to)"
+}
+
+test "blocks" {
+    assert of("# A\n\nB\n===\n\n---\n") == "h1(A) h1(B) hr"
+    assert of("```py x\na = 1\n```") == "code:py(a = 1)"
+    assert of("> a\n>\n> > b") == "quote(p(a) quote(p(b)))"
+    assert of("> [!NOTE]\n> hi") == "quoteNOTE(p(hi))"
+    assert of("| a | b |\n|---|:-:|\n| 1 | **2** |\n| 3 |") .starts_with("table2(a|b; 1|b<2>; 3")
+}
+
+test "lists nest and end" {
+    assert of("- a\n- b\n  1. c\n  2. d\n- e\n\nz") == "ul(p(a); p(b) ol1(p(c); p(d)); p(e)) p(z)"
+    assert of("- a\n  - b\n    - c\n\nz") == "ul(p(a) ul(p(b) ul(p(c)))) p(z)"
+    assert of("3. a\n\n4. b") == "ol3~(p(a); p(b))"
+    assert of("- [x] a\n- [ ] b") == "ul([x]p(a); [ ]p(b))"
+    assert of("> - a\n> - b\n\nz") == "quote(ul(p(a); p(b))) p(z)"
+}
+
+test "html keeps its text and drops its tags" {
+    assert of("a<br>b <b>c</b> <!-- no -->d") == "p(a/b b<c> d)"
+    assert of("<h1 align=\"center\">T &amp; U</h1>") == "h1(b<T & U>)"
+    assert of("<p>\n<img src='a.png' alt=\"x\" width=\"40\">\n</p>") == "p(img<x>@a.png)"
+    assert of("<!-- a > b -->") == ""
+    assert of("<div") .len() < 20
+}
+
+test "front matter is settings, a rule is a rule" {
+    assert of("---\ntitle: x\n---\n# A") == "code:yaml(title: x) h1(A)"
+    assert of("---\n\nA\n\n---\n") == "hr p(A) hr"
+    assert of("") == ""
+}
+
+test "slugs" { assert slug_of("Hello, World_1!") == "hello-world_1" }
+
+test "emoji are pictures, except in code" {
+    assert of("a \u{2705} `\u{1f389}`") == "p(a img<\u{2705}>@emoji:9989 c<\u{1f389}>)"
+    assert of("\u{1f468}\u{200d}\u{1f469}x") == "p(img<\u{1f468}\u{200d}\u{1f469}>@emoji:128104x)"
+    assert of("1\u{fe0f} \u{2192}") == "p(1\u{fe0f} \u{2192})"
+    assert slug_of("\u{1f680} Go") == "-go"
+}

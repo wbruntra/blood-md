@@ -1,0 +1,47 @@
+namespace blood_md
+
+priv fn laid(src: str, width: f32) -> Laid needs { ui.WindowHost } {
+    let sizes: Map<str, Size> = Map.new()
+    sizes.insert("a.png", Size { w: 400.0, h: 200.0 })
+    lay(Doc.parse(src), width, 16.0, sizes, mut Ruler.new(), ui.Window.headless(.Dark))
+}
+
+/// Whether nothing sticks out of the page, sideways or below.
+priv fn is_inside(l: Laid) -> bool {
+    for m in l.marks {
+        let (x, y, w) = match m { .Words { x, y, w, .. } => (x, y, w), .Slab { x, y, w, .. } => (x, y, w), .Link { x, y, w, .. } => (x, y, w), .Picture { x, y, w, .. } => (x, y, w) }
+        if x < -5.0 || x + w > l.w + 5.0 || y < -4.0 || y > l.h { return false }
+    }
+    true
+}
+
+priv fn lines_of(l: Laid) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in l.marks { if m is .Words { text, .. } { out.push(text.clone()) } }
+    out
+}
+
+test "words wrap at the width" {
+    provide { ui.WindowHost } {
+        // Eight points a character: ten fit.
+        assert std.text.join(lines_of(laid("aaaa bbbb cccc", 80.0)), "/") == "aaaa bbbb/cccc"
+        assert std.text.join(lines_of(laid("aaaaa bbb**b**, cc", 80.0)), "/") == "aaaaa/bbb/b/, cc"
+        assert std.text.join(lines_of(laid("abcdefghijklmnopqrstuvwxyz", 80.0)), "/") == "abcdefghij/klmnopqrst/uvwxyz"
+        assert std.text.join(lines_of(laid("éééééééééééé", 80.0)), "/") == "éééééééééé/éé"
+    }
+}
+
+test "nothing sticks out, however narrow" {
+    provide { ui.WindowHost } {
+        let src = "# A heading that is long\n\n`some code` and [a link](x) ![](a.png)\n\n| aaaaaaaaaaaaaaa | b |\n|---|--:|\n| cccc cccc cccc | dddddddd ddd |\n\n- [x] done\n- one\n  1. two\n\n> [!TIP]\n> hey\n\n```sh\necho 'a very long line of code that does not fit in the box at all, really'\n```\n"
+        for w in [300.0f32, 480.0, 760.0] { assert is_inside(laid(src, w)) }
+    }
+}
+
+test "headings can be linked to" {
+    provide { ui.WindowHost } {
+        let l = laid("# One\n\n## Two\n\n## Two", 400.0)
+        assert l.sections.len() == 3
+        assert l.sections[2].slug == "two-1" && l.sections[2].y > l.sections[1].y
+    }
+}

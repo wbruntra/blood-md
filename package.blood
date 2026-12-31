@@ -1,0 +1,17 @@
+/// `blood-md`: a window that shows a Markdown file.
+Package {
+    name: "blood_md"
+    version: "0.1.0"
+    src: "."
+    entry: "blood_md.main"
+    toolchain: "0.0.28"
+    deps: [
+        Dep { name: "html", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

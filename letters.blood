@@ -1,0 +1,129 @@
+/// Characters the window's own fonts lack. The toolkit falls back to one font on Linux and draws
+/// text in one colour, so other scripts get a face each here, and emoji are pictures out of the
+/// system's Noto Color Emoji.
+namespace blood_md
+
+/// How the address of an emoji starts, among the pictures. Its code follows, in decimal.
+pub const EMOJI: str = "emoji:"
+
+pub const EMOJI_FONT: str = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
+
+/// The character at `i`, and how many bytes it takes.
+pub fn char_at(s: str, i: u64) -> (u32, u64) {
+    let b = s.byte(i).to_u32()
+    let n: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+    if n == 1 || i + n > s.len() { return (b, 1) }
+    let c = if n == 4 { b & 0x07 } else if n == 3 { b & 0x0F } else { b & 0x1F }
+    for k in 1..n { c = (c << 6) | (s.byte(i + k).to_u32() & 0x3F) }
+    (c, n)
+}
+
+/// Characters below U+1F000 that are emoji without being asked to be.
+priv const EARLY: [u32; 57] = [
+    0x231A, 0x231B, 0x23E9, 0x23EA, 0x23EB, 0x23EC, 0x23F0, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615, 0x267F, 0x2693, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE,
+    0x26C4, 0x26C5, 0x26CE, 0x26D4, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26FA, 0x26FD, 0x2705, 0x270A, 0x270B, 0x2728, 0x274C, 0x274E, 0x2753, 0x2754, 0x2755,
+    0x2757, 0x2795, 0x2796, 0x2797, 0x27B0, 0x27BF, 0x2B1B, 0x2B1C, 0x2B50, 0x2B55, 0x1F004, 0x1F0CF, 0x1F18E, 0x1F191, 0x1F192, 0x1F193, 0x1F195, 0x1F197, 0x1F19A,
+]
+
+priv const JOINER: u32 = 0x200D
+priv const AS_EMOJI: u32 = 0xFE0F
+
+priv fn is_early(c: u32) -> bool { for e in EARLY { if e == c { return true } }; false }
+priv fn is_skin(c: u32) -> bool { c >= 0x1F3FB && c <= 0x1F3FF }
+
+/// The emoji at `i` and how many bytes it takes with what changes it, or nothing. Of several joined
+/// into one, such as a family, only the first is told.
+pub fn emoji_at(s: str, i: u64) -> Option<(u32, u64)> {
+    if s.byte(i) < 0xE2 { return .None }
+    let (c, n) = char_at(s, i)
+    let asked = i + n < s.len() && char_at(s, i + n).0 == AS_EMOJI
+    if !(asked && c >= 0x2100) && !is_early(c) && !(c >= 0x1F1E6 && c <= 0x1F1FF) && !(c >= 0x1F300 && c <= 0x1FAFF) { return .None }
+    let at = i + n
+    while at < s.len() {
+        let (d, k) = char_at(s, at)
+        if d == AS_EMOJI || is_skin(d) { at += k; continue }
+        if d != JOINER || at + k >= s.len() { break }
+        at += k + char_at(s, at + k).1
+    }
+    .Some((c, at - i))
+}
+
+/// Which script a character is of, as a number, or 0 when the window's own fonts have it.
+pub fn script_of(c: u32) -> u32 {
+    if c < 0x0590 || (c >= 0x1E00 && c < 0x2E80) || c == 0xFEFF || c == AS_EMOJI { 0 }
+    else if c >= 0xAC00 && c < 0xD7B0 { 2 }
+    else if c < 0x2E80 { 16 + (c >> 7) }
+    else if c < 0xFB00 || (c >= 0xFF00 && c < 0xFFF0) || (c >= 0x20000 && c < 0x40000) { 1 }
+    else { 1024 + (c >> 8) }
+}
+
+/// Whether a line may start with this character though no space comes before it.
+pub fn starts_line(c: u32) -> bool {
+    script_of(c) == 1 && !(c >= 0x3001 && c <= 0x3002) && c != 0x300D && c != 0x300F && c != 0x3011 && c != 0x30FC && c != 0xFF01 && c != 0xFF09 && c != 0xFF0C && c != 0xFF0E && c != 0xFF1A && c != 0xFF1B && c != 0xFF1F
+}
+
+/// The scripts in a text that need a font, each with a character to find it by.
+pub fn scripts_in(s: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) < 0xD6 { i += 1; continue }
+        let (c, n) = char_at(s, i)
+        let k = script_of(c)
+        i += n
+        if k == 0 || out.len() >= 40 { continue }
+        let known = false
+        for o in out { if o.0 == k { known = true } }
+        if !known { out.push((k, c)) }
+    }
+    out
+}
+
+/// Where the big-endian tables of a font file are. Reads past the end answer 0.
+priv fn u16_at(b: [u8], i: u64) -> u64 { if i + 2 > b.len { 0 } else { b[i].to_u64() * 256 + b[i + 1].to_u64() } }
+priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) * 65536 + u16_at(b, i + 2) }
+
+priv fn table_at(b: [u8], name: str) -> u64 {
+    for i in 0..u16_at(b, 4) {
+        let at = 12 + i * 16
+        if at + 16 <= b.len && std.text.from_utf8_lossy(b[at..(at + 4)]) == name { return u32_at(b, at + 8) }
+    }
+    0
+}
+
+priv fn glyph_of(b: [u8], c: u32) -> u64 {
+    let cmap = table_at(b, "cmap")
+    if cmap == 0 { return 0 }
+    for i in 0..u16_at(b, cmap + 2) {
+        let sub = cmap + u32_at(b, cmap + 4 + i * 8 + 4)
+        if u16_at(b, sub) != 12 { continue }
+        for g in 0..std.num.min(u32_at(b, sub + 12), 100_000) {
+            let at = sub + 16 + g * 12
+            let first = u32_at(b, at)
+            if c.to_u64() >= first && c.to_u64() <= u32_at(b, at + 4) { return u32_at(b, at + 8) + c.to_u64() - first }
+        }
+    }
+    0
+}
+
+/// The PNG of an emoji in a font that keeps them as pictures (`CBDT`), or nothing.
+pub fn emoji_png(b: [u8], c: u32) -> Option<Vec<u8>> {
+    let glyph = glyph_of(b, c)
+    let places = table_at(b, "CBLC")
+    let data = table_at(b, "CBDT")
+    if glyph == 0 || places == 0 || data == 0 || u32_at(b, places + 4) == 0 { return .None }
+    let list = places + u32_at(b, places + 8)
+    for i in 0..std.num.min(u32_at(b, places + 16), 10_000) {
+        let first = u16_at(b, list + i * 8)
+        if glyph < first || glyph > u16_at(b, list + i * 8 + 2) { continue }
+        let sub = list + u32_at(b, list + i * 8 + 4)
+        let kind = u16_at(b, sub)
+        let at = data + u32_at(b, sub + 4) + (if kind == 1 { u32_at(b, sub + 8 + (glyph - first) * 4) } else if kind == 3 { u16_at(b, sub + 8 + (glyph - first) * 2) } else { return .None })
+        // The size of the picture comes after its measures.
+        let head: u64 = match u16_at(b, sub + 2) { 17 => 5, 18 => 8, 19 => 0, _ => return .None }
+        let from = at + head + 4
+        let n = u32_at(b, at + head)
+        return if n == 0 || from + n > b.len { .None } else { .Some(b[from..(from + n)].to_vec()) }
+    }
+    .None
+}

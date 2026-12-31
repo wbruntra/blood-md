@@ -1,0 +1,246 @@
+ui(linux): touchpad momentum and longer touchpad scrolling on Wayland
+
+For Blood v0.0.28. Ported from the patch for v0.0.26 in 2026-12-31-gh-app/notes.
+v0.0.28 has its own longer steps for a mouse wheel, so that part is left out.
+
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 2d96dc3..aee5481 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1500,6 +1500,10 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+             int t = ms_until(s->rep_next_ns, now);
+             if (t < timeout) timeout = t;
+         }
++        if (s->fling_active) {
++            int t = ms_until(s->fling_next_ns, now);
++            if (t < timeout) timeout = t;
++        }
+         if (s->dead) {
+             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
+             (void)ui_linux_poll_fds(s, host, NULL, timeout);
+@@ -1529,6 +1533,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
+             s->rep_next_ns = now + 1000000000uLL / (uint64_t)s->rep_rate;
+         }
+     }
++    if (s->kind == UI_SURFACE_WAYLAND && s->fling_active && inbox_empty && now >= s->fling_next_ns) wayland_fling_step(s, now);
+     if (drive_ticks && now >= s->next_tick_ns) {
+         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
+         s->next_tick_ns = now + TICK_NS;
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index d545224..4e0fe42 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -66,6 +66,8 @@
+ #define EV_DOWN   4u
+ #define EV_UP     5u
+ #define EV_SCROLL 6u
++#define FLING_TICK_NS 8000000uLL
++#define FLING_DECAY_S 0.325
+ #define EV_KEY    7u
+ #define EV_TEXT   8u
+ #define EV_QUIT   10u
+@@ -181,6 +183,15 @@ typedef struct LinuxShell {
+     double                ptr_x, ptr_y;
+     bool                  axis_fine;
+     int32_t               axis_discrete_y;
++    bool                  axis_finger; // only fingers on a touchpad coast after they lift
++    // Momentum: Wayland leaves it to the client. The last few finger deltas give the speed.
++    uint32_t              fling_t[8];  // compositor milliseconds
++    double                fling_d[8];  // points
++    uint32_t              fling_n;     // samples ever taken in this gesture
++    bool                  fling_active;
++    double                fling_vel;   // points per second
++    uint64_t              fling_last_ns;
++    uint64_t              fling_next_ns;
+ 
+     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
+     struct xkb_context   *xkb_ctx;
+@@ -333,6 +344,7 @@ UI_LINUX_INTERNAL void     ui_linux_ti_clear_pending_locked(LinuxShell *s);
+ UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
+ UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
+ UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
++UI_LINUX_INTERNAL void     wayland_fling_step(LinuxShell *s, uint64_t now);
+ UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
+ UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 6963041..a6cffac 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -772,6 +772,7 @@ static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
+     set_focus(s, false);
+ }
+ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
++    ((LinuxShell *)d)->fling_active = false;
+     (void)k; (void)t;
+     LinuxShell *s = d;
+     if (s->no_key) return;
+@@ -854,6 +855,7 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_sur
+ // Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
+ // not while the button is down, when the move would drag what it holds there.
+ static void pointer_left(LinuxShell *s) {
++    s->fling_active = false;
+     bool dragging = s->ptr_buttons != 0u;
+     s->ptr_inside = false;
+     s->ptr_buttons = 0u;
+@@ -868,6 +870,7 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_sur
+ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
++    s->fling_active = false; // a finger is back on the touchpad
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
+@@ -885,6 +888,7 @@ static inline bool wayland_button_code(uint32_t button, uint32_t *out) {
+ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
++    s->fling_active = false;
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+     uint32_t btn = 0u;
+     if (wayland_button_code(button, &btn)) {
+@@ -895,15 +899,24 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t,
+     }
+ }
+ // Wayland scrolls down by positive points; EV_SCROLL uses content-motion sign, 120 pt/notch on Linux.
++// Fingers on a touchpad scroll three times their distance.
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+-    (void)p; (void)t;
++    (void)p;
+     LinuxShell *s = d;
+     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+     int32_t disc = s->axis_discrete_y;
+     s->axis_discrete_y = 0;
+     double dy = s->axis_fine
+-        ? -wl_fixed_to_double(v)
++        ? -wl_fixed_to_double(v) * (s->axis_finger ? 3.0 : 1.0)
+         : (disc != 0 ? -(double)disc * 120.0 : -wl_fixed_to_double(v) * 12.0);
++    s->fling_active = false;
++    if (s->axis_finger) {
++        uint32_t i = s->fling_n++ % 8u;
++        s->fling_t[i] = t;
++        s->fling_d[i] = dy;
++    } else {
++        s->fling_n = 0u;
++    }
+     uint32_t wflag = s->axis_fine ? UI_WHEEL_PRECISE : UI_WHEEL_NOTCH;
+     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st) | wflag, .b = clamp_fp16(dy), .t_ns = mono_ns() });
+ }
+@@ -914,8 +927,52 @@ static void ptr_frame(void *d, struct wl_pointer *p) {
+ static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
+     (void)p;
+     ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
++    ((LinuxShell *)d)->axis_finger = source == WL_POINTER_AXIS_SOURCE_FINGER;
++}
++// The fingers lifted: coast at the speed of their last tenth of a second.
++static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
++    (void)p;
++    LinuxShell *s = d;
++    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
++    uint32_t n = s->fling_n < 8u ? s->fling_n : 8u;
++    uint32_t total = s->fling_n;
++    s->fling_n = 0u;
++    if (n < 2u) return;
++    uint32_t last = s->fling_t[(total - 1u) % 8u];
++    if (t - last > 60u) return; // the fingers rested before lifting
++    double sum = 0.0;
++    uint32_t first = last, used = 0u;
++    for (uint32_t k = 0u; k < n; k++) {
++        uint32_t i = (total - 1u - k) % 8u;
++        if (last - s->fling_t[i] > 100u) break;
++        first = s->fling_t[i];
++        sum += s->fling_d[i];
++        used++;
++    }
++    if (used < 2u || last == first) return;
++    // `used` deltas cover `used` intervals, one more than lies between their timestamps.
++    double secs = (double)(last - first) / 1000.0 * (double)used / (double)(used - 1u);
++    double vel = sum / secs;
++    if (vel > -80.0 && vel < 80.0) return;
++    if (vel > 8000.0) vel = 8000.0;
++    if (vel < -8000.0) vel = -8000.0;
++    s->fling_vel = vel;
++    s->fling_last_ns = mono_ns();
++    s->fling_next_ns = s->fling_last_ns + FLING_TICK_NS;
++    s->fling_active = true;
++}
++UI_LINUX_INTERNAL void wayland_fling_step(LinuxShell *s, uint64_t now) {
++    double dt = (double)(now - s->fling_last_ns) / 1e9;
++    if (dt > 0.05) dt = 0.05;
++    double dy = s->fling_vel * dt;
++    s->fling_vel /= 1.0 + dt / FLING_DECAY_S;
++    s->fling_last_ns = now;
++    s->fling_next_ns = now + FLING_TICK_NS;
++    bool done = s->fling_vel > -30.0 && s->fling_vel < 30.0;
++    if (done) s->fling_active = false;
++    uint32_t phase = done ? UI_WHEEL_PHASE_ENDED : UI_WHEEL_PHASE_CHANGED;
++    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st) | UI_WHEEL_PRECISE | (phase << UI_WHEEL_MOMENTUM_SHIFT), .b = clamp_fp16(dy), .t_ns = now });
+ }
+-static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
+ static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) {
+     (void)p;
+     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ((LinuxShell *)d)->axis_discrete_y += v;
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 17375c3..376282f 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -4923,7 +4923,7 @@ static void check_wayland(void) {
+     assert(sc.kind == EV_SCROLL && sc.mods == (UI_MOD_SHIFT | UI_WHEEL_NOTCH) && sc.a == 0 && sc.b == 120 * 16);
+ 
+     // Wayland axis_discrete overrides compositor axis magnitude (e.g. 15 -> 120 pt/notch);
+-    // finger/continuous axis_source marks UI_WHEEL_PRECISE at 1:1.
++    // finger/continuous axis_source marks UI_WHEEL_PRECISE, at 3:1 for a finger and 1:1 otherwise.
+     ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_WHEEL);
+     ptr_l.axis_discrete(&s, s.wl_ptr, WL_POINTER_AXIS_VERTICAL_SCROLL, 1);
+     ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(15));
+@@ -4934,7 +4934,49 @@ static void check_wayland(void) {
+     ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(7));
+     ptr_l.frame(&s, s.wl_ptr);
+     sc = pop_ev(&s);
+-    assert(sc.kind == EV_SCROLL && sc.mods == (UI_MOD_SHIFT | UI_WHEEL_PRECISE) && sc.b == -7 * 16);
++    assert(sc.kind == EV_SCROLL && sc.mods == (UI_MOD_SHIFT | UI_WHEEL_PRECISE) && sc.b == -21 * 16);
++    ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(7));
++    ptr_l.axis_stop(&s, s.wl_ptr, 1, WL_POINTER_AXIS_VERTICAL_SCROLL);
++    sc = pop_ev(&s);
++    assert(sc.b == -7 * 16 && !s.fling_active);
++
++    // Fingers that lift while moving coast: 5 units each 10 ms is 1500 pt/s, and it dies down.
++    ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_FINGER);
++    for (uint32_t k = 0; k < 6u; k++) {
++        ptr_l.axis(&s, s.wl_ptr, 1000u + k * 10u, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(5));
++        (void)pop_ev(&s);
++    }
++    ptr_l.axis_stop(&s, s.wl_ptr, 1060u, WL_POINTER_AXIS_VERTICAL_SCROLL);
++    assert(s.fling_active && s.fling_vel < -1499.0 && s.fling_vel > -1501.0);
++    int64_t coast = 0;
++    uint32_t steps = 0u;
++    while (s.fling_active) {
++        wayland_fling_step(&s, s.fling_next_ns);
++        sc = pop_ev(&s);
++        uint32_t phase = (sc.mods & UI_WHEEL_MOMENTUM_MASK) >> UI_WHEEL_MOMENTUM_SHIFT;
++        assert(sc.kind == EV_SCROLL && (sc.mods & UI_WHEEL_PRECISE) && sc.b <= 0);
++        assert(phase == (s.fling_active ? UI_WHEEL_PHASE_CHANGED : UI_WHEEL_PHASE_ENDED));
++        coast += sc.b;
++        assert(++steps < 1000u);
++    }
++    assert(coast < -400 * 16 && coast > -520 * 16);
++
++    // Fingers that rest before lifting don't coast, and a move, a press or a wheel notch stops one that does.
++    for (uint32_t how = 0; how < 4u; how++) {
++        ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_FINGER);
++        for (uint32_t k = 0; k < 6u; k++) ptr_l.axis(&s, s.wl_ptr, 2000u + k * 10u, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(5));
++        ptr_l.axis_stop(&s, s.wl_ptr, how == 0u ? 2200u : 2060u, WL_POINTER_AXIS_VERTICAL_SCROLL);
++        assert(s.fling_active == (how != 0u));
++        if (how == 1u) ptr_l.motion(&s, s.wl_ptr, 2070u, wl_fixed_from_int(250), wl_fixed_from_int(151));
++        if (how == 2u) ptr_l.button(&s, s.wl_ptr, 9, 2070u, 0x110u, WL_POINTER_BUTTON_STATE_PRESSED);
++        if (how == 3u) {
++            ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_WHEEL);
++            ptr_l.axis(&s, s.wl_ptr, 2070u, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(10));
++        }
++        assert(!s.fling_active);
++        while (s.head != s.tail) (void)pop_ev(&s);
++    }
+ 
+     teardown_wayland(&s);
+     xkb_context_unref(s.xkb_ctx);

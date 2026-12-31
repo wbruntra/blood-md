@@ -1,0 +1,245 @@
+/// What the window shows and how it answers: the state, the messages and `draw`.
+namespace blood_md
+
+pub enum Do {
+    Window { w: f32, h: f32, focused: bool }
+    Scroll { by: f32 }
+    /// By a part of the window's height.
+    Page { by: f32 }
+    Edge { bottom: bool }
+    Follow { to: str }
+    Back
+    Zoom { by: i64 }
+    Theme
+    Quit
+}
+
+/// What the main loop has to do, as it needs the window or the system.
+pub enum Chore {
+    ScrollBy { by: f32 }
+    ScrollTo { y: f32 }
+    Open { path: str, anchor: str }
+    Back
+    Browse { url: str }
+    Reload
+}
+
+@derive(Copy)
+pub struct Art { pub id: ui.ImageId, pub size: Size }
+
+pub struct App {
+    pub path: str = ""
+    pub doc: Doc
+    pub laid: Laid = Laid {}
+    pub art: Map<str, Art>
+    /// Counts the documents that were opened, so each starts at its top.
+    pub visit: u64 = 0
+    pub w: f32
+    pub h: f32
+    pub focused: bool = true
+    /// In percent.
+    pub zoom: i64 = 100
+    pub dark: bool
+    /// How far it is scrolled, in steps of `STRIDE`.
+    pub near: f32 = 0.0
+    pub stale: bool = true
+    pub chores: Vec<Chore> = []
+}
+
+/// The page is painted this far beyond the window, and again each time it has moved so far.
+pub const STRIDE: f32 = 600.0
+/// Text is no wider than this, at 100%.
+priv const MEASURE: f32 = 760.0
+priv const TOP: f32 = 40.0
+priv const BOTTOM: f32 = 80.0
+
+pub fn App.scale(a: App) -> f32 { a.zoom.to_f32() / 100.0 }
+pub fn App.text_width(a: App) -> f32 { std.f32.floor(std.num.max(std.num.min(MEASURE * a.scale(), a.w - 56.0), 160.0)) }
+pub fn App.page_height(a: App) -> f32 { a.laid.h + TOP + BOTTOM }
+pub fn App.most(a: App) -> f32 { std.num.max(a.page_height() - a.h, 0.0) }
+pub fn App.pane(a: App) -> ui.Id { ui.key("root").child("page${a.visit}") }
+
+pub fn App.section_y(a: App, slug: str) -> Option<f32> {
+    for s in a.laid.sections { if s.slug == slug { return .Some(std.num.max(s.y + TOP - 16.0, 0.0)) } }
+    .None
+}
+
+pub fn App.act(mut a: App, move msg: Do, mut c: ui.Cmds<Do>) {
+    match move msg {
+        .Window { w, h, focused } => {
+            if w != a.w { a.stale = true }
+            // The file may have been edited in between.
+            if focused && !a.focused { a.chores.push(.Reload) }
+            a.w = w
+            a.h = h
+            a.focused = focused
+        }
+        .Scroll { by } => a.chores.push(.ScrollBy { by })
+        .Page { by } => a.chores.push(.ScrollBy { by: by * std.num.max(a.h - 60.0, 60.0) })
+        .Edge { bottom } => a.chores.push(.ScrollTo { y: if bottom { a.most() } else { 0.0 } })
+        .Follow { to } => a.follow(to)
+        .Back => a.chores.push(.Back)
+        .Zoom { by } => {
+            let to = if by == 0 { 100 } else { std.num.clamp(a.zoom + by, 50, 250) }
+            if to != a.zoom { a.zoom = to; a.stale = true }
+        }
+        .Theme => a.dark = !a.dark
+        .Quit => c.quit()
+    }
+}
+
+/// A click on a link: a section, a web page, or a file beside this one.
+priv fn App.follow(mut a: App, to: str) {
+    if to.starts_with("#") {
+        let slug = std.text.ascii_lower_str(unescape(to[1..to.len()].clone()))
+        if a.section_y(slug) is .Some(y) { a.chores.push(.ScrollTo { y }) } else if slug == "top" || slug.is_empty() { a.chores.push(.ScrollTo { y: 0.0 }) }
+        return
+    }
+    if is_web(to) { a.chores.push(.Browse { url: to.clone() }); return }
+    let (file, anchor) = split_anchor(to)
+    if is_markdown(file) { a.chores.push(.Open { path: beside(a.path, file), anchor }) }
+}
+
+/// Only these go to the browser. Anything else a document could name might start a program.
+pub fn is_web(to: str) -> bool {
+    let low = std.text.ascii_lower_str(to)
+    low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")
+}
+
+pub fn is_markdown(file: str) -> bool {
+    let low = std.text.ascii_lower_str(file)
+    !low.contains("://") && (low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdown") || low.ends_with(".mkd"))
+}
+
+pub fn split_anchor(to: str) -> (str, str) {
+    let cut = to.find("#") catch { _ => return (to.clone(), "") }
+    (to[0..cut].clone(), to[(cut + 1)..to.len()].clone())
+}
+
+/// The path of `file` as a document at `path` writes it.
+pub fn beside(path: str, file: str) -> str {
+    let name = unescape(file)
+    if name.starts_with("/") { return name }
+    let dir = std.path.parent(path) ?? ""
+    std.path.normalize(std.path.join(dir, name))
+}
+
+/// `%20` and the like as the bytes they stand for.
+pub fn unescape(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() + 0 && hex(s.byte(i + 1)) < 16 && hex(s.byte(i + 2)) < 16 {
+            out.push(hex(s.byte(i + 1)) * 16 + hex(s.byte(i + 2)))
+            i += 3
+        } else { out.push(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 }
+}
+
+priv fn rgb(x: u32) -> ui.Color { ui.Color.srgb(((x >> 16) & 0xFF).to_u8(), ((x >> 8) & 0xFF).to_u8(), (x & 0xFF).to_u8(), 1.0) }
+
+pub fn color(i: Ink, dark: bool) -> ui.Color {
+    match i {
+        .Clear => ui.Color.clear()
+        .Text => rgb(if dark { 0xDFE1E5 } else { 0x24272B })
+        .Muted => rgb(if dark { 0x9A9FA8 } else { 0x646B75 })
+        .Accent => rgb(if dark { 0x7FB4FF } else { 0x1A5FC4 })
+        .Page => rgb(if dark { 0x191B1E } else { 0xFFFFFF })
+        .Box => rgb(if dark { 0x25282D } else { 0xF2F4F6 })
+        .Border => rgb(if dark { 0x3A3F46 } else { 0xD5D9DF })
+        .Alert { kind } => rgb(match kind {
+            0 => if dark { 0x7FB4FF } else { 0x1A5FC4 }
+            1 => if dark { 0x5CC47C } else { 0x1B7F3B }
+            2 => if dark { 0xBC97F5 } else { 0x7B47C9 }
+            3 => if dark { 0xDFAA45 } else { 0x946200 }
+            _ => if dark { 0xF27D76 } else { 0xC62F2B }
+        })
+        .Tone { tone } => match tone {
+            .Comment | .Info => color(.Muted, dark)
+            .Keyword => rgb(if dark { 0xF08A82 } else { 0xBF2F3A })
+            .StringLit | .Addition => rgb(if dark { 0x8FD19E } else { 0x1B6E37 })
+            .Number | .Constant => rgb(if dark { 0x8CC2FF } else { 0x0A56B0 })
+            .Function => rgb(if dark { 0xCBA9F7 } else { 0x6B3FB5 })
+            .Type | .Property => rgb(if dark { 0xE9B872 } else { 0x8A4B00 })
+            .Deletion => rgb(if dark { 0xF27D76 } else { 0xA82A26 })
+            _ => color(.Text, dark)
+        }
+    }
+}
+
+pub fn draw(a: App, mut v: ui.View<Do>) {
+    let page = v.style(ui.Style { bg: .Some(color(.Page, a.dark)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+        keys(mut v)
+        v.scroll("page${a.visit}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.stack("paper", ui.Box { w: .Fixed(a.w), h: .Fixed(a.page_height()) }) { mut v => paper(a, mut v) }
+        }
+    }
+}
+
+priv fn keys(mut v: ui.View<Do>) {
+    let none = ui.Mods {}
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Down, none, .Scroll { by: 60.0 })
+    v.key(.Up, none, .Scroll { by: -60.0 })
+    v.key(.Space, none, .Page { by: 1.0 })
+    v.key(.Space, ui.Mods { shift: true }, .Page { by: -1.0 })
+    v.key(.PageDown, none, .Page { by: 1.0 })
+    v.key(.PageUp, none, .Page { by: -1.0 })
+    v.key(.Home, none, .Edge { bottom: false })
+    v.key(.End, none, .Edge { bottom: true })
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Backspace, none, .Back)
+    v.key(.Char { ch: '=' }, ctrl, .Zoom { by: 10 })
+    v.key(.Char { ch: '+' }, ctrl, .Zoom { by: 10 })
+    v.key(.Char { ch: '+' }, ui.Mods { cmd: true, shift: true }, .Zoom { by: 10 })
+    v.key(.Char { ch: '-' }, ctrl, .Zoom { by: -10 })
+    v.key(.Char { ch: '0' }, ctrl, .Zoom { by: 0 })
+    v.key(.Char { ch: 'd' }, ctrl, .Theme)
+    v.key(.Char { ch: 'q' }, ctrl, .Quit)
+    v.key(.Char { ch: 'w' }, ctrl, .Quit)
+}
+
+/// Paints the marks near the window: boxes, then words over them, then what can be clicked.
+priv fn paper(a: App, mut v: ui.View<Do>) {
+    let dx = std.f32.floor(std.num.max((a.w - a.laid.w) / 2.0, 0.0))
+    let from = a.near - STRIDE - TOP
+    let to = a.near + a.h + STRIDE * 2.0 - TOP
+    for m in a.laid.marks {
+        if m is .Slab { x, y, w, h, fill, edge, radius } && y <= to && y + h >= from {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + dx, y: y + TOP, w, h }, fill: color(fill, a.dark), radius, border_w: if edge == .Clear { 0.0 } else { 1.0 }, border_color: color(edge, a.dark) })
+        }
+    }
+    for m in a.laid.marks {
+        if m is .Words { x, y, w, h, text, font, ink } && y <= to && y >= from - 100.0 {
+            let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: x + dx, y: y + TOP, w: w + 8.0, h }, color: color(ink, a.dark), font })
+        }
+    }
+    for i in 0..a.laid.marks.len() {
+        match a.laid.marks[i] {
+            .Picture { x, y, w, h, src } => if y <= to && y + h >= from && a.art.lookup(src) is .Some(art) {
+                place(mut v, i, x + dx, y + TOP) { mut v => v.image("i", ui.Size { w, h }, art.id) }
+            }
+            .Link { x, y, w, h, to: target } => if y <= to && y + h >= from {
+                place(mut v, i, x + dx, y + TOP) { mut v =>
+                    let look = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(.Accent, a.dark).with_alpha(0.14)), radius: 3.0 })
+                    v.rect("a", ui.Box { w: .Fixed(w), h: .Fixed(h), style: look })
+                    v.on_click(.Follow { to: target.clone() })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Puts something at a point of the stack it is in.
+priv fn place(mut v: ui.View<Do>, ix: u64, x: f32, y: f32, body: (mut ui.View<Do>) -> () from { body }) {
+    let g = v.open_col_ix(ix, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } })
+    defer v.end(move g)
+    body(mut v)
+}

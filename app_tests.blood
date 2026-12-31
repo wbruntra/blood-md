@@ -1,0 +1,66 @@
+namespace blood_md
+
+test "links to files and pages" {
+    assert beside("/a/b/c.md", "../d%20e.md") == "/a/d e.md"
+    assert beside("c.md", "x/d.md") == "x/d.md"
+    assert unescape("100%") == "100%" && unescape("%zz%41") == "%zzA"
+    assert is_web("HTTPS://x") && !is_web("file:///etc/passwd") && !is_web("javascript:x")
+    assert is_markdown("a/B.MD") && !is_markdown("run.sh") && !is_markdown("ftp://x/a.md")
+    let (file, anchor) = split_anchor("a.md#b")
+    assert file == "a.md" && anchor == "b"
+}
+
+priv fn opened(src: str) -> App needs { ui.WindowHost } {
+    let a = App { path: "docs/a.md", doc: Doc.parse(src), art: Map.new(), w: 600.0, h: 400.0, dark: false }
+    a.laid = lay(a.doc, a.text_width(), 16.0, Map.new(), mut Ruler.new(), ui.Window.headless(.Dark))
+    a
+}
+
+/// Clicks the middle of the `n`th link.
+priv fn click(mut a: App, n: u64) {
+    let w = ui.Scene.open<Do>(256, a.w, a.h)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let k: u64 = 0
+    let dx = std.f32.floor((a.w - a.laid.w) / 2.0)
+    for m in a.laid.marks.clone() {
+        if m is .Link { x, y, w: lw, h: lh, .. } {
+            if k == n {
+                let px = x + dx + lw / 2.0
+                let py = y + 40.0 + lh / 2.0
+                w.input_with(mut a, .Down { x: px, y: py }, draw, on)
+                w.input_with(mut a, .Up { x: px, y: py }, draw, on)
+            }
+            k += 1
+        }
+    }
+}
+
+priv fn on(mut a: App, move msg: Do, move c: ui.Cmds<Do>) -> ui.Cmds<Do> { a.act(move msg, mut c); move c }
+
+test "clicks on links" {
+    provide { ui.WindowHost } {
+        let a = opened("[web](https://x.y) [file](../b.md#c) [here](#end) [run](evil.sh)\n\n# End")
+        click(mut a, 0)
+        assert a.chores.len() == 1 && a.chores[0] is .Browse { url: "https://x.y" }
+        click(mut a, 1)
+        assert a.chores.len() == 2 && a.chores[1] is .Open { path: "b.md", anchor: "c" }
+        click(mut a, 2)
+        assert a.chores.len() == 3 && a.chores[2] is .ScrollTo { .. }
+        click(mut a, 3)
+        assert a.chores.len() == 3
+    }
+}
+
+test "keys scroll and zoom" {
+    provide { ui.WindowHost } {
+        let a = opened("x")
+        let w = ui.Scene.open<Do>(256, a.w, a.h)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Key { key: .Down }, draw, on)
+        assert a.chores.len() == 1 && a.chores[0] is .ScrollBy { .. }
+        w.input_with(mut a, .Key { key: .Char { ch: '=' }, mods: ui.Mods { cmd: true } }, draw, on)
+        assert a.zoom == 110 && a.stale
+    }
+}
