@@ -63,3 +63,7 @@ fingers leave the touchpad (Wayland only). `install.sh` applies it to a copy of 
 `~/.cache/blood-md`; a plain `blood build` works too, without the gliding.
 
 `blood test` runs the tests. `blood-md --shot page.png FILE` saves a picture without a window.
+
+## License
+
+[MIT](LICENSE). The patch changes code from Blood, which is MIT too, copyright Anomaly.
