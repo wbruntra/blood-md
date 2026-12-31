@@ -1,0 +1,168 @@
+/// Selecting text with the pointer, and what is copied.
+namespace blood_md
+
+/// A place in the text: before the byte `at` of a run, which is `dx` from the run's left.
+@derive(Copy)
+pub struct Spot { pub run: u64, pub at: u64, pub dx: f32 }
+
+/// From `from` up to `to`. `by` says what a drag goes by: 1 letters, 2 words, 3 lines of the source.
+@derive(Copy)
+pub struct Pick {
+    pub from: Spot
+    pub to: Spot
+    /// What the press selected, which stays in while the pointer is dragged.
+    pub first: Spot
+    pub last: Spot
+    pub by: u32
+}
+
+pub fn Spot.before(a: Spot, b: Spot) -> bool { a.run < b.run || (a.run == b.run && a.at < b.at) }
+pub fn Pick.is_empty(p: Pick) -> bool { !p.from.before(p.to) }
+
+priv fn Laid.spot(l: Laid, run: u64, at: u64, mut r: Ruler, sh: ui.Window) -> Spot needs { ui.WindowHost } {
+    let q = l.runs[run]
+    Spot { run, at, dx: if at == 0 { 0.0 } else if at >= q.text.len() { q.w } else { r.width(sh, q.text[0..at], q.font) } }
+}
+
+/// The run nearest to a point: on the nearest line first, then along it.
+pub fn Laid.run_at(l: Laid, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far: f32 = 0.0
+    let aside: f32 = 0.0
+    for i in 0..l.runs.len() {
+        let q = l.runs[i]
+        let dy = std.num.max(std.num.max(q.y - y, y - q.y - q.h), 0.0)
+        let dx = std.num.max(std.num.max(q.x - x, x - q.x - q.w), 0.0)
+        if best is .None || dy < far || (dy == far && dx < aside) { best = .Some(i); far = dy; aside = dx }
+    }
+    best
+}
+
+/// Whether there is text right under a point.
+pub fn Laid.is_text(l: Laid, x: f32, y: f32) -> bool {
+    let .Some(i) = l.run_at(x, y) else { return false }
+    let q = l.runs[i]
+    x >= q.x - 3.0 && x <= q.x + q.w + 3.0 && y >= q.y && y <= q.y + q.h
+}
+
+/// The place between two letters nearest to a point.
+priv fn Laid.spot_at(l: Laid, x: f32, y: f32, mut r: Ruler, sh: ui.Window) -> Option<Spot> needs { ui.WindowHost } {
+    let .Some(i) = l.run_at(x, y) else { return .None }
+    let q = l.runs[i]
+    let dx = x - q.x
+    if !q.whole.is_empty() { return .Some(l.spot(i, if dx * 2.0 < q.w { 0 } else { q.text.len() }, mut r, sh)) }
+    let n = fit(q.text, dx, q.font, mut r, sh)
+    if n < q.text.len() {
+        let next = next_char(q.text, n)
+        let left = r.width(sh, q.text[0..n], q.font)
+        if dx > (left + r.width(sh, q.text[0..next], q.font)) / 2.0 { n = next }
+    }
+    .Some(l.spot(i, n, mut r, sh))
+}
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80 }
+
+/// The letter, word or line that a point is on.
+priv fn Laid.unit(l: Laid, x: f32, y: f32, by: u32, mut r: Ruler, sh: ui.Window) -> Option<(Spot, Spot)> needs { ui.WindowHost } {
+    if by <= 1 {
+        let .Some(s) = l.spot_at(x, y, mut r, sh) else { return .None }
+        return .Some((s, s))
+    }
+    let .Some(i) = l.run_at(x, y) else { return .None }
+    if by == 2 {
+        let q = l.runs[i]
+        if !q.whole.is_empty() || q.text.is_empty() { return .Some((l.spot(i, 0, mut r, sh), l.spot(i, q.text.len(), mut r, sh))) }
+        // The letter under the pointer, not the nearest gap.
+        let lo = std.num.min(fit(q.text, x - q.x, q.font, mut r, sh), q.text.floor_char_boundary(q.text.len() - 1))
+        let hi = next_char(q.text, lo)
+        if is_word(q.text.byte(lo)) {
+            while lo > 0 && is_word(q.text.byte(lo - 1)) { lo -= 1 }
+            while hi < q.text.len() && is_word(q.text.byte(hi)) { hi += 1 }
+        }
+        return .Some((l.spot(i, lo, mut r, sh), l.spot(i, hi, mut r, sh)))
+    }
+    let lo = i
+    let hi = i
+    while lo > 0 && part_rank(l.runs[lo].pre) < 2 { lo -= 1 }
+    while hi + 1 < l.runs.len() && part_rank(l.runs[hi + 1].pre) < 2 { hi += 1 }
+    .Some((l.spot(lo, 0, mut r, sh), l.spot(hi, l.runs[hi].text.len(), mut r, sh)))
+}
+
+pub fn Laid.press(l: Laid, x: f32, y: f32, by: u32, mut r: Ruler, sh: ui.Window) -> Option<Pick> needs { ui.WindowHost } {
+    let .Some(u) = l.unit(x, y, by, mut r, sh) else { return .None }
+    .Some(Pick { from: u.0, to: u.1, first: u.0, last: u.1, by })
+}
+
+/// The selection once the pointer is dragged to a point.
+pub fn Laid.drag(l: Laid, p: Pick, x: f32, y: f32, mut r: Ruler, sh: ui.Window) -> Pick needs { ui.WindowHost } {
+    let .Some(u) = l.unit(x, y, p.by, mut r, sh) else { return p }
+    Pick { from: if u.0.before(p.first) { u.0 } else { p.first }, to: if p.last.before(u.1) { u.1 } else { p.last }, ..p }
+}
+
+pub fn Laid.everything(l: Laid) -> Option<Pick> {
+    if l.runs.len() == 0 { return .None }
+    let last = l.runs.len() - 1
+    let from = Spot { run: 0, at: 0, dx: 0.0 }
+    let to = Spot { run: last, at: l.runs[last].text.len(), dx: l.runs[last].w }
+    .Some(Pick { from, to, first: from, last: to, by: 1 })
+}
+
+/// The selected text, with its lines joined where only the window's width broke them.
+pub fn Laid.copied(l: Laid, p: Pick) -> str {
+    let out = ""
+    if p.is_empty() { return out }
+    for i in p.from.run..(p.to.run + 1) {
+        let q = l.runs[i]
+        let lo = if i == p.from.run { p.from.at } else { 0 }
+        let hi = if i == p.to.run { p.to.at } else { q.text.len() }
+        if i > p.from.run { out.push(q.pre) }
+        if hi > lo { out.push(if q.whole.is_empty() { q.text[lo..hi] } else { q.whole }) }
+    }
+    out
+}
+
+/// Where a run is lit, from and to, or nothing. Between two lit words the space is lit too.
+pub fn Laid.lit(l: Laid, p: Pick, i: u64) -> Option<(f32, f32)> {
+    if p.is_empty() || i < p.from.run || i > p.to.run { return .None }
+    let q = l.runs[i]
+    let lo = if i == p.from.run { q.x + p.from.dx } else { q.x }
+    let hi = if i == p.to.run { q.x + p.to.dx } else { q.x + q.w }
+    if i < p.to.run {
+        let n = l.runs[i + 1]
+        if n.y == q.y && n.x > hi && part_rank(n.pre) < 2 { hi = n.x }
+    }
+    if hi > lo { .Some((lo, hi)) } else { .None }
+}
+
+/// How many letters come before a place, spaces left out: the same however the lines are broken.
+priv fn Laid.depth(l: Laid, s: Spot) -> u64 {
+    let n: u64 = 0
+    for i in 0..(s.run + 1) {
+        let q = l.runs[i]
+        let end = if i == s.run { s.at } else { q.text.len() }
+        for k in 0..end { if q.text.byte(k) != ' ' { n += 1 } }
+    }
+    n
+}
+
+/// The place after `n` letters, or right before the next one with `ahead`.
+priv fn Laid.at_depth(l: Laid, n: u64, ahead: bool, mut r: Ruler, sh: ui.Window) -> Option<Spot> needs { ui.WindowHost } {
+    let left = if ahead { n + 1 } else { n }
+    for i in 0..l.runs.len() {
+        let q = l.runs[i]
+        for k in 0..q.text.len() {
+            if q.text.byte(k) == ' ' { continue }
+            left -= std.num.min(left, 1)
+            if left == 0 { return .Some(l.spot(i, if ahead { k } else { k + 1 }, mut r, sh)) }
+        }
+    }
+    .None
+}
+
+/// The same selection in the same text laid out anew.
+pub fn Laid.moved(l: Laid, p: Pick, to: Laid, mut r: Ruler, sh: ui.Window) -> Option<Pick> needs { ui.WindowHost } {
+    if p.is_empty() { return .None }
+    let .Some(from) = to.at_depth(l.depth(p.from), true, mut r, sh) else { return .None }
+    let .Some(end) = to.at_depth(l.depth(p.to), false, mut r, sh) else { return .None }
+    .Some(Pick { from, to: end, first: from, last: end, by: 1 })
+}

@@ -37,16 +37,21 @@ xdg-mime default blood-md.desktop text/markdown
 |:----|:-------------|
 | Arrows, Space, Page Up/Down, Home, End | Scroll |
 | Ctrl `+` / `-` / `0` | Text size |
+| Ctrl `C`, Ctrl `A`, Esc | Copy, select all, select nothing |
 | Ctrl `D` | Dark or light (starts as the desktop is) |
 | Alt Left, Backspace | Back to the document before |
 | Ctrl `Q`, Ctrl `W` | Close |
+
+Drag to select text; a double click takes a word, a triple click a paragraph, and Shift with a click
+extends to there. Code is copied exactly, tabs included, and paragraphs without the line breaks of the
+window.
 
 Web links open in the browser, links to other Markdown files in the same window. The file is read
 again when the window gets the focus back.
 
 ## What it doesn't do
 
-- Text can't be selected or copied.
+- A selection can't be started on a link, only next to it.
 - Footnotes and math show as written.
 - Pictures from the web are not fetched, and SVG is not drawn; their descriptions show instead.
 
@@ -54,6 +59,7 @@ again when the window gets the focus back.
 
 - `doc.blood` turns Markdown into a tree of blocks.
 - `lay.blood` places every word, box and picture for a page width.
+- `pick.blood` selects text and says what is copied.
 - `letters.blood` finds emoji, and the scripts that need another font.
 - `app.blood` paints what is in view and handles keys and links.
 - `main.blood` is the window loop, files and pictures.

@@ -1,7 +1,7 @@
 /// `blood-md FILE` opens a window on a Markdown file.
 namespace blood_md
 
-priv const USAGE: str = "usage: blood-md [--light | --dark] [--zoom PERCENT] [--size WxH] [--shot PNG] [FILE | -]\n\nShows a Markdown file. `-` reads standard input.\n--shot saves a picture of the page without opening a window.\n"
+priv const USAGE: str = "usage: blood-md [--light | --dark] [--zoom PERCENT] [--size WxH] [--shot PNG] [--select-all] [FILE | -]\n\nShows a Markdown file. `-` reads standard input.\n--shot saves a picture of the page without opening a window.\n"
 
 priv const HINT: str = "# blood-md\n\nOpen a Markdown file with this program, or name one in a terminal:\n\n```sh\nblood-md README.md\n```\n"
 
@@ -12,7 +12,7 @@ priv const SCRIPT_FACES: u8 = ui.FACE_USER + 8
 /// The window has room for 256 pictures.
 priv const MOST_PICTURES: u64 = 200
 
-priv struct Flags { file: str = "", theme: Option<bool> = Option.None, zoom: i64 = 100, w: f32 = 900.0, h: f32 = 900.0, shot: str = "", down: f32 = 0.0, help: bool = false, bad: str = "" }
+priv struct Flags { file: str = "", theme: Option<bool> = Option.None, zoom: i64 = 100, w: f32 = 900.0, h: f32 = 900.0, shot: str = "", down: f32 = 0.0, all: bool = false, help: bool = false, bad: str = "" }
 
 priv fn read_flags(args: Vec<str>) -> Flags {
     let f = Flags {}
@@ -21,6 +21,7 @@ priv fn read_flags(args: Vec<str>) -> Flags {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         match args[i] {
             "-h" | "--help" => f.help = true
+            "--select-all" => f.all = true
             "--light" => f.theme = .Some(false)
             "--dark" => f.theme = .Some(true)
             "--zoom" => { f.zoom = std.num.clamp((std.num.parse_u64(next) ?? 100).to_i64(), 50, 250); i += 1 }
@@ -89,6 +90,8 @@ priv fn run(flags: Flags, first: str) -> u8 needs { ui.WindowHost, std.sys.Proce
                     theme: if s.dark { .Dark } else { .Light }
                 })
                 sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
+                // The page moves on while the pointer is held past its edge.
+                if s.held is .Some(_) { sh.every("creep", std.time.millis(16), .Creep) }
                 if shooting { sh.every("shot", std.time.millis(20), .Scroll { by: 0.0 }) }
             },
             { _, s, mut v => draw(s, mut v) },
@@ -99,6 +102,28 @@ priv fn run(flags: Flags, first: str) -> u8 needs { ui.WindowHost, std.sys.Proce
             match move c {
                 .ScrollBy { by } => scroll(mut r, a, by)
                 .ScrollTo { y } => { let now = offset(mut r, a); scroll(mut r, a, y - now) }
+                .Press { x, y, clicks, more } => {
+                    let _ = r.with_window(ui.app.MAIN) { mut w => a.press(x, y, clicks, more, mut ruler, w) }
+                    changed = true
+                }
+                .Drag => {
+                    if a.held is .Some(at) {
+                        let now = offset(mut r, a)
+                        let up = at.1 - now
+                        let by = if up < 0.0 { up } else if up > a.h { up - a.h } else { 0.0 }
+                        if by != 0.0 {
+                            scroll(mut r, a, std.num.clamp(by * 0.3, -60.0, 60.0))
+                            // The pointer stays where it is in the window, so it is elsewhere on the page.
+                            a.held = .Some((at.0, at.1 + offset(mut r, a) - now))
+                        }
+                    }
+                    let _ = r.with_window(ui.app.MAIN) { mut w => a.stretch(mut ruler, w) }
+                    changed = true
+                }
+                .Copy => {
+                    let what = a.copied()
+                    if !what.is_empty() { let _ = r.with_window(ui.app.MAIN) { mut w => if !w.clipboard_write(what) { std.sys.Stdio.eprintln("blood-md: couldn't copy") } } }
+                }
                 .Browse { url } => { let _ = heard(["setsid", "-f", "xdg-open", url]) }
                 .Open { path, anchor: to } => {
                     let next = read(path) catch { e => { std.sys.Stdio.eprintln("blood-md: $e"); continue } }
@@ -127,6 +152,7 @@ priv fn run(flags: Flags, first: str) -> u8 needs { ui.WindowHost, std.sys.Proce
                     text = move next
                     // Not a new visit, so it stays where it is scrolled.
                     a.doc = Doc.parse(text)
+                    a.pick = .None
                     hang(mut r, mut a)
                     dress(mut r, mut ruler, text)
                     a.stale = true
@@ -140,7 +166,11 @@ priv fn run(flags: Flags, first: str) -> u8 needs { ui.WindowHost, std.sys.Proce
             // The same place stays in view when the page gets another height.
             let part = offset(mut r, a) / std.num.max(a.page_height(), 1.0)
             let had = a.laid.h > 0.0
-            let _ = r.with_window(ui.app.MAIN) { mut w => a.laid = lay(a.doc, a.text_width(), 16.0 * a.scale(), sizes, mut ruler, w) }
+            let _ = r.with_window(ui.app.MAIN) { mut w =>
+                let next = lay(a.doc, a.text_width(), 16.0 * a.scale(), sizes, mut ruler, w)
+                if a.pick is .Some(p) { a.pick = a.laid.moved(p, next, mut ruler, w) }
+                a.laid = move next
+            }
             if had && part > 0.0 { a.chores.push(.ScrollTo { y: part * a.page_height() }) }
             changed = true
         }
@@ -148,12 +178,13 @@ priv fn run(flags: Flags, first: str) -> u8 needs { ui.WindowHost, std.sys.Proce
             if a.section_y(std.text.ascii_lower_str(unescape(anchor))) is .Some(y) { a.chores.push(.ScrollTo { y }) }
             anchor = ""
         }
+        if shooting && quiet == 2 && flags.all { a.pick = a.laid.everything(); changed = true }
         if shooting && quiet == 2 && flags.down > 0.0 { scroll(mut r, a, flags.down) }
         let near = std.f32.floor(offset(mut r, a) / STRIDE) * STRIDE
         if near != a.near { a.near = near; changed = true }
         if changed { r.invalidate(ui.app.MAIN) }
         if a.chores.len() > 0 { r.wake_now() }
-        point(mut r)
+        point(mut r, a)
         if shooting {
             quiet += 1
             if quiet == 8 {
@@ -176,6 +207,8 @@ priv fn show(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, text: str) needs
     a.doc = Doc.parse(text)
     a.visit += 1
     a.near = 0.0
+    a.pick = .None
+    a.held = .None
     a.laid = Laid {}
     a.stale = true
     hang(mut r, mut a)
@@ -251,12 +284,15 @@ priv fn scroll(mut r: ui.app.Runner<ui.app.Main, Do>, a: App, by: f32) {
     }
 }
 
-/// Gives the pointer a hand over a link.
-priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>) needs { ui.WindowHost } {
+/// Gives the pointer a hand over a link, and a bar over text.
+priv fn point(mut r: ui.app.Runner<ui.app.Main, Do>, a: App) needs { ui.WindowHost } {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     if move (r.take_slot(ix)) is .Some(lw) {
         let on_link = lw.session.scene.slab.v.decl.find(lw.session.scene.hovered()) is .Some(n) && lw.session.scene.slab.v.decl.msg[n.to_u64()] is .Some(_)
-        let _ = lw.sh.set_cursor(if on_link { .Pointer } else { .Default })
+        let x = lw.session.scene.eph.pointer_x
+        let y = lw.session.scene.eph.pointer_y
+        let on_text = a.held is .Some(_) || (x >= 0.0 && y >= 0.0 && a.over_text(x, y + lw.session.scene.scroll_of(a.pane())))
+        let _ = lw.sh.set_cursor(if on_link && a.held is .None { .Pointer } else if on_text { .Text } else { .Default })
         r.restore_slot(ix, move lw)
     }
 }

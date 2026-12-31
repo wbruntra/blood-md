@@ -21,7 +21,22 @@ pub enum Mark {
 
 pub struct Section { pub slug: str, pub y: f32 }
 
-pub struct Laid { pub w: f32 = 0.0, pub h: f32 = 0.0, pub marks: Vec<Mark> = [], pub sections: Vec<Section> = [] }
+/// A stretch of text that can be selected. They are in reading order.
+pub struct Run {
+    pub x: f32
+    pub w: f32
+    /// The top and the height of its whole line, the same for all on it.
+    pub y: f32
+    pub h: f32
+    pub text: str
+    pub font: ui.Font
+    /// What comes before it when it is copied together with the one before.
+    pub pre: str
+    /// What it is copied as, when that isn't its text. It is then selected as one: an emoji, a tab.
+    pub whole: str = ""
+}
+
+pub struct Laid { pub w: f32 = 0.0, pub h: f32 = 0.0, pub marks: Vec<Mark> = [], pub runs: Vec<Run> = [], pub sections: Vec<Section> = [] }
 
 /// A picture's own size.
 @derive(Copy)
@@ -84,7 +99,18 @@ priv fn Ruler.parts(r: Ruler, s: str, face: u8, alone: bool) -> Vec<(str, u8, bo
     out
 }
 
-priv struct Pen { marks: Vec<Mark> = [], sections: Vec<Section> = [] }
+/// `sep` is what comes between the last run and the next.
+priv struct Pen { marks: Vec<Mark> = [], sections: Vec<Section> = [], runs: Vec<Run> = [], sep: str = "" }
+
+/// Keeps the last run and the next apart by at least this.
+priv fn Pen.part(mut p: Pen, sep: str) { if part_rank(sep) > part_rank(p.sep) { p.sep = sep.clone() } }
+
+priv fn part_rank(s: str) -> u64 { if s.contains("\n\n") { 4 } else if s.contains("\n") { 3 } else if s.contains("\t") { 2 } else { s.len() } }
+
+priv fn Pen.run(mut p: Pen, x: f32, w: f32, y: f32, h: f32, text: str, font: ui.Font, whole: str) {
+    let sep = std.mem.replace(mut p.sep, "")
+    p.runs.push(Run { x, w, y, h, text: text.clone(), font, pre: if p.runs.len() == 0 { "" } else { sep }, whole: whole.clone() })
+}
 
 /// How text looks where it is.
 @derive(Copy)
@@ -93,7 +119,7 @@ priv struct Way { size: f32, heavy: bool, ink: Ink, lead: f32, align: Align }
 pub fn lay(d: Doc, width: f32, size: f32, sizes: Map<str, Size>, mut r: Ruler, sh: ui.Window) -> Laid needs { ui.WindowHost } {
     let p = Pen {}
     let h = stack_blocks(mut p, d.blocks, 0.0, 0.0, width, Way { size, heavy: false, ink: .Text, lead: 1.65, align: .Left }, false, sizes, mut r, sh)
-    Laid { w: width, h, marks: move p.marks, sections: move p.sections }
+    Laid { w: width, h, marks: move p.marks, runs: move p.runs, sections: move p.sections }
 }
 
 /// Lays blocks under each other from `y0`. Answers their height.
@@ -103,6 +129,7 @@ priv fn stack_blocks(mut p: Pen, list: Vec<Block>, x: f32, y0: f32, w: f32, way:
     for i in 0..list.len() {
         let b = list[i]
         if i > 0 {
+            p.part(if tight { "\n" } else { "\n\n" })
             y += std.f32.round(way.size * (match b {
                 .Heading { level, .. } => if level <= 2 { 2.0 } else { 1.6 }
                 .Rule => 1.8
@@ -122,7 +149,7 @@ priv fn stack_blocks(mut p: Pen, list: Vec<Block>, x: f32, y0: f32, w: f32, way:
                 let indent = std.f32.round(way.size * 1.7)
                 let row = std.f32.round(way.size * way.lead)
                 for k in 0..items.len() {
-                    if k > 0 { y += std.f32.round(way.size * (if is_tight { 0.3 } else { 0.8 })) }
+                    if k > 0 { p.part(if is_tight { "\n" } else { "\n\n" }); y += std.f32.round(way.size * (if is_tight { 0.3 } else { 0.8 })) }
                     list_sign(mut p, items[k], ordered, start + k, x + indent, y, row, way, mut r, sh)
                     y += std.num.max(stack_blocks(mut p, items[k].blocks, x + indent, y, w - indent, way, is_tight, sizes, mut r, sh), row)
                 }
@@ -134,6 +161,7 @@ priv fn stack_blocks(mut p: Pen, list: Vec<Block>, x: f32, y0: f32, w: f32, way:
                 if !alert.is_empty() {
                     let name = "${alert[0..1]}${std.text.ascii_lower_str(alert[1..alert.len()].clone())}"
                     y += flow(mut p, [.Text { text: name, marks: 0, link: "" }], x + pad, y, w - pad, Way { heavy: true, ink: edge, ..way }, sizes, mut r, sh) + 4.0
+                    p.part("\n")
                 }
                 y += stack_blocks(mut p, inner, x + pad, y, w - pad, Way { ink: if alert.is_empty() { .Muted } else { way.ink }, ..way }, false, sizes, mut r, sh)
                 p.marks.push(.Slab { x, y: from, w: 3.0, h: y - from, fill: edge, edge: .Clear, radius: 1.5 })
@@ -197,7 +225,10 @@ priv fn code_block(mut p: Pen, lang: str, text: str, x: f32, y0: f32, w: f32, si
     let y = y0 + pad * 0.85
     let lexer = syntax.start(lang)
     let body = if text.ends_with("\n") { text[0..(text.len() - 1)].clone() } else { text.clone() }
+    let first = true
     for raw in body.split("\n") {
+        if !first { p.sep.push("\n") }
+        first = false
         let line = raw.replace("\r", "").replace("\t", "    ")
         let tones: Vec<syntax.Span> = []
         syntax.lex_line(mut lexer, line, mut tones)
@@ -205,6 +236,13 @@ priv fn code_block(mut p: Pen, lang: str, text: str, x: f32, y0: f32, w: f32, si
         let cx: f32 = 0.0
         let at: u64 = 0
         let t: u64 = 0
+        // Tabs that indent are copied as tabs, though they show as spaces.
+        while raw.len() > at / 4 && raw.byte(at / 4) == '\t' && at + 4 < cols {
+            p.run(x + pad + cx, adv * 4.0, y, row, "    ", font, "\t")
+            cx += adv * 4.0
+            col += 4
+            at += 4
+        }
         while at < line.len() {
             // The next stretch of one tone. What no span covers is plain.
             while t < tones.len() && tones[t].end <= at { t += 1 }
@@ -224,6 +262,7 @@ priv fn code_block(mut p: Pen, lang: str, text: str, x: f32, y0: f32, w: f32, si
                     let f = ui.Font.sized(font.size_pt, q.1)
                     let pw = r.width(sh, q.0, f)
                     let (up, down) = if q.1 == font.face { (a, d) } else { r.reach(sh, f) }
+                    p.run(x + pad + cx, pw, y, row, q.0, f, "")
                     if !q.0.trim().is_empty() { p.marks.push(.Words { x: x + pad + cx, y: y + (row - a - d) / 2.0 + a - up, w: pw, h: up + down, text: q.0.clone(), font: f, ink: .Tone { tone } }) }
                     cx += pw
                 }
@@ -321,7 +360,7 @@ priv fn flow(mut p: Pen, text: Vec<Inline>, x: f32, y0: f32, w: f32, way: Way, s
     let used: f32 = 0.0
     let i: u64 = 0
     while i < all.len() {
-        if all[i].ends_line { y += put_line(mut p, mut line, mut used, x, y, w, way, mut r, sh); i += 1; continue }
+        if all[i].ends_line { y += put_line(mut p, mut line, mut used, x, y, w, way, mut r, sh); p.part("\n"); i += 1; continue }
         // What has no space inside stays together, though its looks may change.
         let j = i + 1
         let wide = all[i].wide()
@@ -329,6 +368,7 @@ priv fn flow(mut p: Pen, text: Vec<Inline>, x: f32, y0: f32, w: f32, way: Way, s
         let gap = if line.len() > 0 { all[i].gap } else { 0.0 }
         if line.len() > 0 && used + gap + wide > w + 0.5 {
             y += put_line(mut p, mut line, mut used, x, y, w, way, mut r, sh)
+            if gap > 0.0 { p.part(" ") }
             gap = 0.0
         }
         for k in i..j {
@@ -337,7 +377,7 @@ priv fn flow(mut p: Pen, text: Vec<Inline>, x: f32, y0: f32, w: f32, way: Way, s
             // Wider than a whole line, such as a long address: cut where it fits.
             while wide > w + 0.5 && q.src.is_empty() && used + q.gap + q.pre + q.w > w {
                 let n = fit(q.text, w - used - q.gap - q.pre, q.font, mut r, sh)
-                if n == 0 && line.len() > 0 { y += put_line(mut p, mut line, mut used, x, y, w, way, mut r, sh); q.gap = 0.0; continue }
+                if n == 0 && line.len() > 0 { y += put_line(mut p, mut line, mut used, x, y, w, way, mut r, sh); if q.gap > 0.0 { p.part(" ") }; q.gap = 0.0; continue }
                 if n == 0 { n = next_char(q.text, 0) }
                 if n >= q.text.len() { break }
                 let head = q.clone()
@@ -397,8 +437,10 @@ priv fn put_line(mut p: Pen, mut line: Vec<Piece>, mut used_now: f32, x0: f32, y
     let i: u64 = 0
     while i < words.len() {
         x += words[i].gap + words[i].pre
+        if words[i].gap > 0.0 { p.part(" ") }
         if !words[i].src.is_empty() {
             let q = words[i]
+            if q.src.starts_with(EMOJI) { p.run(x, q.w, y, tall, q.text, q.font, q.text) }
             let below = if q.src.starts_with(EMOJI) { q.h * 0.2 } else { 4.0 }
             p.marks.push(.Picture { x, y: ground - q.h + below, w: q.w, h: q.h, src: q.src.clone() })
             if !q.link.is_empty() { p.marks.push(.Link { x, y: ground - q.h + below, w: q.w, h: q.h, to: q.link.clone() }) }
@@ -423,6 +465,7 @@ priv fn put_line(mut p: Pen, mut line: Vec<Piece>, mut used_now: f32, x0: f32, y
             let side = std.f32.round(way.size * 0.28)
             p.marks.push(.Slab { x: x - side, y: ground - a - 1.0, w: wide + side * 2.0, h: a + d + 2.0, fill: .Box, edge: .Clear, radius: 5.0 })
         }
+        p.run(x, wide, y, tall, text, q.font, "")
         p.marks.push(.Words { x, y: ground - a, w: wide, h: a + d, text: move text, font: q.font, ink })
         if q.marks & STRIKE != 0 { p.marks.push(.Slab { x, y: std.f32.round(ground - a * 0.32), w: wide, h: 1.0, fill: ink, edge: .Clear, radius: 0.0 }) }
         if !q.link.is_empty() { p.marks.push(.Link { x, y: ground - a, w: wide, h: a + d, to: q.link.clone() }) }
@@ -466,7 +509,9 @@ priv fn table(mut p: Pen, aligns: Vec<Align>, rows: Vec<Vec<Vec<Inline>>>, x: f3
         p.marks.push(.Slab { x, y, w: total, h: 0.0, fill: .Clear, edge: .Clear, radius: 0.0 })
         let tall: f32 = 0.0
         let cx = x
+        if i > 0 { p.sep.push("\n") }
         for c in 0..rows[i].len() {
+            if c > 0 { p.sep.push("\t") }
             let look = Way { heavy: i == 0, align: aligns[c], ..way }
             tall = std.num.max(tall, flow(mut p, rows[i][c], cx + side, y + side * 0.6, std.num.max(widths[c] - side * 2.0, way.size), look, sizes, mut r, sh) + side * 1.2)
             cx += widths[c]

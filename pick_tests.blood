@@ -1,0 +1,95 @@
+namespace blood_md
+
+/// Eight points a letter, as without a window every one is half as wide as tall.
+priv fn middle(l: Laid, i: u64) -> f32 { l.runs[i].y + l.runs[i].h / 2.0 }
+
+/// All of a document, copied.
+priv fn whole(src: str, w: f32) -> str needs { ui.WindowHost } {
+    let l = laid(src, w)
+    if l.everything() is .Some(p) { l.copied(p) } else { "" }
+}
+
+test "what is copied reads like the page" {
+    provide { ui.WindowHost } {
+        assert whole("aaaa bbbb cccc\ndddd", 80.0) == "aaaa bbbb cccc dddd"
+        assert whole("abcdefghijklmnopqrstuvwxyz", 80.0) == "abcdefghijklmnopqrstuvwxyz"
+        assert whole("a **b**c `d` [e](f)", 400.0) == "a bc d e"
+        assert whole("a  \nb", 400.0) == "a\nb"
+        assert whole("# One\n\nTwo\n\n- a\n- b\n  1. c\n\n> q", 400.0) == "One\n\nTwo\n\na\nb\nc\n\nq"
+        assert whole("| a | b |\n|---|---|\n| | d |\n| e | f |", 400.0) == "a\tb\n\td\ne\tf"
+        assert whole("> [!TIP]\n> hey", 400.0) == "Tip\nhey"
+        assert whole("a \u{1f389} b", 400.0) == "a \u{1f389} b"
+        // Code comes out as it is in the file, though long lines wrap.
+        let code = "all:\n\techo 1\n\n\t\tx  = 2 # a line that is much too long for so narrow a box\n    y"
+        assert whole("```make\n$code\n```\n\nz", 200.0) == "$code\n\nz"
+    }
+}
+
+test "the pointer selects letters, words and lines" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let r = Ruler.new()
+        let l = laid("Hello big_world, how\n\nsecond **line** here", 400.0)
+        let y = middle(l, 0)
+        let .Some(p) = l.press(9.0, y, 1, mut r, sh) else { assert false; return }
+        assert p.is_empty() && l.copied(p) == ""
+        assert l.copied(l.drag(p, 31.0, y, mut r, sh)) == "ell"
+        assert l.copied(l.drag(p, -50.0, y, mut r, sh)) == "H"
+        assert l.copied(l.drag(p, 8.0 * 8.0, middle(l, 1), mut r, sh)) == "ello big_world, how\n\nsecond l"
+        let .Some(w) = l.press(8.0 * 8.0, y, 2, mut r, sh) else { assert false; return }
+        assert l.copied(w) == "big_world"
+        assert l.copied(l.drag(w, 8.0 * 18.0, y, mut r, sh)) == "big_world, how"
+        assert l.copied(l.drag(w, 8.0, y, mut r, sh)) == "Hello big_world"
+        let .Some(t) = l.press(3.0, middle(l, 1), 3, mut r, sh) else { assert false; return }
+        assert l.copied(t) == "second line here"
+        assert l.is_text(9.0, y) && !l.is_text(390.0, y)
+        assert laid("", 400.0).press(1.0, 1.0, 1, mut r, sh) is .None
+    }
+}
+
+test "a selection survives another width" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let r = Ruler.new()
+        let wide = laid("aaaa bbbb cccc dddd", 400.0)
+        let .Some(p) = wide.press(8.0 * 6.0, middle(wide, 0), 1, mut r, sh) else { assert false; return }
+        let q = wide.drag(p, 8.0 * 12.0, middle(wide, 0), mut r, sh)
+        assert wide.copied(q) == "bbb cc"
+        let slim = laid("aaaa bbbb cccc dddd", 80.0)
+        let .Some(m) = wide.moved(q, slim, mut r, sh) else { assert false; return }
+        assert slim.copied(m) == "bbb cc"
+    }
+}
+
+test "a drag through the window selects, and a click lets go" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let r = Ruler.new()
+        let a = opened("alpha beta gamma\n\n[link](#x)")
+        let w = ui.Scene.open<Do>(256, a.w, a.h)
+        let fake = ui.FakeShell {}
+        let _ = w.step_with(a, mut fake, ui.OutlineText {}, draw)
+        let x = a.left()
+        let y = 40.0 + middle(a.laid, 0)
+        w.input_with(mut a, .Down { x: x + 8.0 * 6.0, y }, draw, on)
+        assert a.held is .Some(_) && a.chores.len() == 1
+        a.press(x + 8.0 * 6.0, y, 1, false, mut r, sh)
+        w.input_with(mut a, .Move { x: x + 8.0 * 10.0, y }, draw, on)
+        a.stretch(mut r, sh)
+        assert a.copied() == "beta"
+        w.input_with(mut a, .Up { x: x + 8.0 * 10.0, y }, draw, on)
+        assert a.held is .None && a.copied() == "beta"
+        // Shift goes on from there.
+        a.press(x + 8.0 * 16.0, y, 1, true, mut r, sh)
+        assert a.copied() == "beta gamma"
+        a.press(x + 8.0, y, 1, false, mut r, sh)
+        assert a.copied() == ""
+        w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, on)
+        assert a.copied() == "alpha beta gamma\n\nlink"
+        a.chores = []
+        w.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, on)
+        assert a.chores.len() == 1 && a.chores[0] is .Copy
+        w.input_with(mut a, .Key { key: .Escape }, draw, on)
+        assert a.pick is .None
+    }
+}
