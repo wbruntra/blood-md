@@ -10,6 +10,23 @@ pictures, emoji, simple HTML and front matter.
 
 ## Install
 
+Download `blood-md-0.1.0-linux-x86_64.tar.gz` from the
+[releases](https://github.com/wbruntra/blood-md/releases), then:
+
+```sh
+tar xzf blood-md-0.1.0-linux-x86_64.tar.gz
+cd blood-md-0.1.0-linux-x86_64
+./install.sh            # to ~/.local, with a menu entry
+blood-md README.md      # or "Open with" in the file manager; `-` reads standard input
+```
+
+It is for 64-bit Intel and AMD, with glibc 2.38 or newer (Ubuntu 24.04 or later) and a Vulkan
+driver. The installer names anything that your system lacks.
+
+Colour emoji come from Noto Color Emoji (`fonts-noto-color-emoji` on Ubuntu).
+
+## Build it yourself
+
 You need:
 
 - Blood 0.0.28
@@ -17,13 +34,13 @@ You need:
 - a Vulkan driver, and [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 in `/usr/local`
 - the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig
 
-Colour emoji come from Noto Color Emoji (`fonts-noto-color-emoji` on Ubuntu). It has only been
-tried on Ubuntu 26.04 with Wayland.
-
 ```sh
 ./install.sh            # builds, and installs to ~/.local/bin with a menu entry
-blood-md README.md      # or "Open with" in the file manager; `-` reads standard input
 ```
+
+`release.sh` makes the package for a release.
+
+## Use it by default
 
 To open Markdown files with it by default:
 
@@ -65,7 +82,7 @@ again when the window gets the focus back.
 - `main.blood` is the window loop, files and pictures.
 
 `patches/touchpad-momentum.patch` changes Blood's `ui` package so that a page keeps gliding when the
-fingers leave the touchpad (Wayland only). `install.sh` applies it to a copy of Blood 0.0.28 in
+fingers leave the touchpad (Wayland only). `build.sh` applies it to a copy of Blood 0.0.28 in
 `~/.cache/blood-md`; a plain `blood build` works too, without the gliding.
 
 `blood test` runs the tests. `blood-md --shot page.png FILE` saves a picture without a window.
